@@ -320,7 +320,9 @@ void imp_gd204_FillRect_CGapiSurface_QAEJPAUtagRECT_KKPAU_GDFILLRECTFX_Z(CpuCont
     if (x0 >= x1 || y0 >= y1) { w32_ret(ctx, 4, kGdOk); return; }
 
     uint32_t fillPx = 0xFF000000u | (col & 0x00FFFFFFu);
-    uint32_t opacity = ((flags & 0x04u) && fxVa) ? std::min(255u, mem_rd32(ctx->mem, fxVa)) : 255u;
+    // GapiDraw 2.04: GDFILLRECT_OPACITY = 0x01, _GDFILLRECTFX.dwOpacity at +0x00.
+    uint32_t opacity = ((flags & 0x01u) && fxVa) ? std::min(255u, mem_rd32(ctx->mem, fxVa)) : 255u;
+    if (opacity == 0u) { w32_ret(ctx, 4, kGdOk); return; }
     for (int y = y0; y < y1; ++y) {
         uint32_t* row = dst->rgba.data() + static_cast<size_t>(y) * dst->w;
         if (opacity >= 255u) {
@@ -342,7 +344,47 @@ void imp_gd204_BltFast_CGapiSurface_QAEJJJPAV1_PAUtagRECT_KPAU_GDBLTFASTFX_Z(Cpu
 
     auto dst = gapi().getSurface(getObjHandle(ctx, ctx->ecx));
     auto src = gapi().getSurface(getObjHandle(ctx, srcObjVa));
-    if (!dst || !src || dst->w <= 0 || src->w <= 0) { w32_ret(ctx, 6, kGdOk); return; }
+    if (!dst || dst->w <= 0 || dst->h <= 0) { w32_ret(ctx, 6, kGdOk); return; }
+
+    // Verified GapiDraw 2.04 flags & _GDBLTFASTFX layout (recomp_05.c:10153..10391):
+    //   0x01 = GDBLTFAST_KEYSRC
+    //   0x02 = GDBLTFAST_COLORFILL  (_GDBLTFASTFX + 0x00 = dwFillColor, 0x00BBGGRR)
+    //   0x04 = GDBLTFAST_OPACITY    (_GDBLTFASTFX + 0x04 = dwOpacity, 0..255)
+    const bool isColorFill = (flags & 0x02u) != 0 && fxVa != 0;
+    const uint32_t opacity = ((flags & 0x04u) && fxVa)
+                                 ? std::min(255u, mem_rd32(ctx->mem, fxVa + 0x04u))
+                                 : 255u;
+    if (opacity == 0u) { w32_ret(ctx, 6, kGdOk); return; }
+
+    if (isColorFill) {
+        const int defW = src ? src->w : dst->w;
+        const int defH = src ? src->h : dst->h;
+        Rect sr = readGuestRect(ctx->mem, srcRectVa, defW, defH);
+        const int bw = sr.right - sr.left;
+        const int bh = sr.bottom - sr.top;
+        if (bw <= 0 || bh <= 0) { w32_ret(ctx, 6, kGdOk); return; }
+
+        Rect cl = dst->effectiveClip();
+        const int x0 = std::max(dx, cl.left);
+        const int y0 = std::max(dy, cl.top);
+        const int x1 = std::min(dx + bw, cl.right);
+        const int y1 = std::min(dy + bh, cl.bottom);
+        if (x0 >= x1 || y0 >= y1) { w32_ret(ctx, 6, kGdOk); return; }
+
+        const uint32_t fillPx = 0xFF000000u | (mem_rd32(ctx->mem, fxVa + 0x00u) & 0x00FFFFFFu);
+        for (int y = y0; y < y1; ++y) {
+            uint32_t* row = dst->rgba.data() + static_cast<size_t>(y) * dst->w;
+            if (opacity >= 255u) {
+                for (int x = x0; x < x1; ++x) row[x] = fillPx;
+            } else {
+                for (int x = x0; x < x1; ++x) row[x] = blendPixel(row[x], fillPx, opacity);
+            }
+        }
+        w32_ret(ctx, 6, kGdOk);
+        return;
+    }
+
+    if (!src || src->w <= 0 || src->h <= 0) { w32_ret(ctx, 6, kGdOk); return; }
 
     Rect sr = readGuestRect(ctx->mem, srcRectVa, src->w, src->h);
     if (sr.left < 0) { dx -= sr.left; sr.left = 0; }
@@ -361,9 +403,8 @@ void imp_gd204_BltFast_CGapiSurface_QAEJJJPAV1_PAUtagRECT_KPAU_GDBLTFASTFX_Z(Cpu
     if (dy + bh > cl.bottom) bh = cl.bottom - dy;
     if (bw <= 0 || bh <= 0) { w32_ret(ctx, 6, kGdOk); return; }
 
-    const bool useKey = (flags & 0x02u) != 0 && src->hasColorKey;
+    const bool useKey = (flags & 0x01u) != 0 && src->hasColorKey;
     const uint32_t key = src->colorKey;
-    const uint32_t opacity = ((flags & 0x04u) && fxVa) ? std::min(255u, mem_rd32(ctx->mem, fxVa)) : 255u;
 
     for (int row = 0; row < bh; ++row) {
         const uint32_t* sp = src->rgba.data() + static_cast<size_t>(sy0 + row) * src->w + sx0;
@@ -422,7 +463,9 @@ void imp_gd204_AlphaBltFast_CGapiSurface_QAEJJJPAV1_PAUtagRECT_01KPAU_GDALPHABLT
     if (ay0 + bh > alp->h) bh = alp->h - ay0;
     if (bw <= 0 || bh <= 0) { w32_ret(ctx, 8, kGdOk); return; }
 
-    const uint32_t opacity = ((flags & 0x04u) && fxVa) ? std::min(255u, mem_rd32(ctx->mem, fxVa)) : 255u;
+    // Verified GapiDraw 2.04: GDALPHABLTFAST_OPACITY = 0x01, _GDALPHABLTFASTFX.dwOpacity at +0x00.
+    const uint32_t opacity = ((flags & 0x01u) && fxVa) ? std::min(255u, mem_rd32(ctx->mem, fxVa)) : 255u;
+    if (opacity == 0u) { w32_ret(ctx, 8, kGdOk); return; }
 
     for (int row = 0; row < bh; ++row) {
         const uint32_t* sp = src->rgba.data() + static_cast<size_t>(sy0 + row) * src->w + sx0;
