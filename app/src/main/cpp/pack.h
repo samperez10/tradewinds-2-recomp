@@ -27,6 +27,8 @@ struct PackEntry {
 class Pack {
 public:
     bool load(const std::string& path);
+    // For packs baked into the APK assets (or any in-memory source).
+    bool loadFromMemory(const void* data, size_t size, const std::string& label);
 
     const std::vector<PackEntry>& entries() const { return entries_; }
     const PackEntry* find(const std::string& name) const;
@@ -38,6 +40,8 @@ public:
     uint64_t indexBytes() const { return indexBytes_; }
 
 private:
+    bool parseBlob();
+
     std::string path_;
     std::string error_;
     std::vector<uint8_t> blob_;

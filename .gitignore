@@ -9,3 +9,4 @@ release.jks
 # game data must never be committed
 *.data
 tw2/
+.data/

@@ -45,4 +45,29 @@ android {
             useLegacyPackaging false
         }
     }
+
+    // Packs staged here by stageTw2Assets when -Ptw2DataDir is supplied.
+    sourceSets {
+        main {
+            assets.srcDirs += "$buildDir/generated/tw2assets"
+        }
+    }
+
+    // Stored, not deflated: PNG/OGG/JPG do not compress anyway and this lets
+    // AAsset_getBuffer return a pointer into the APK instead of a copy.
+    androidResources {
+        noCompress 'data'
+    }
+}
+
+def tw2DataDir = project.findProperty('tw2DataDir')
+
+tasks.register('stageTw2Assets', Copy) {
+    from(tw2DataDir ?: "$buildDir/empty-tw2")
+    include '*.data'
+    into layout.buildDirectory.dir('generated/tw2assets/tw2')
+}
+
+tasks.named('preBuild').configure {
+    dependsOn 'stageTw2Assets'
 }

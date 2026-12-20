@@ -38,8 +38,25 @@ jobs:
       - name: Host parser check
         run: bash tools/build_host.sh
 
+      # Optional: bake the game packs into the APK. Set the TW2_DATA_URL secret
+      # to a zip holding TW2_00.data / TW2_01.data. Without it the APK reads
+      # the data from its external files directory instead.
+      - name: Stage game data
+        env:
+          TW2_DATA_URL: ${{ secrets.TW2_DATA_URL }}
+        run: |
+          if [ -n "$TW2_DATA_URL" ]; then
+            mkdir -p .data
+            curl -fsSL --retry 3 -o /tmp/tw2.zip "$TW2_DATA_URL"
+            unzip -j -o /tmp/tw2.zip -d .data >/dev/null
+            ls -l .data
+            echo "TW2_DATA_ARG=-Ptw2DataDir=$PWD/.data" >> "$GITHUB_ENV"
+          else
+            echo "TW2_DATA_URL not set: APK reads packs from external files"
+          fi
+
       - name: Build debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: gradle assembleDebug --no-daemon --stacktrace $TW2_DATA_ARG
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4

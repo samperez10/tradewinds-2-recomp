@@ -26,6 +26,7 @@ else
 fi
 
 gradle assembleRelease --no-daemon --stacktrace \
+    ${TW2_DATA_ARG:-} \
     "-Pandroid.injected.signing.store.file=$root/release.jks" \
     "-Pandroid.injected.signing.store.password=$keystore_password" \
     "-Pandroid.injected.signing.key.alias=$key_alias" \

@@ -6,6 +6,7 @@
 // the data. No game data ships inside the APK.
 
 #include <android_native_app_glue.h>
+#include <android/asset_manager.h>
 #include <android/input.h>
 #include <android/keycodes.h>
 #include <android/log.h>
@@ -77,6 +78,7 @@ struct App {
 
     std::string dataDir;
     std::string reportPath;
+    std::string dataSource;
     std::vector<tw2::Pack> packs;
     std::vector<ImageRef> images;
 
@@ -329,6 +331,7 @@ void drawFrame(App& app) {
 
 void writeReport(App& app) {
     std::string out = "Tradewinds 2 port, pack diagnostics\n";
+    out += "source: " + app.dataSource + "\n";
     out += "data dir: " + app.dataDir + "\n\n";
     out += tw2::buildReport(app.packs);
     char line[256];
@@ -362,6 +365,59 @@ void collectImages(App& app) {
     }
 }
 
+// Packs packaged into the APK under assets/tw2/. Assets are stored with
+// noCompress, so getBuffer hands back a direct pointer into the APK mapping;
+// compressed assets fall back to a read.
+bool loadBundledPacks(App& app) {
+    AAssetManager* manager = app.state->activity->assetManager;
+    if (manager == nullptr) return false;
+
+    AAssetDir* dir = AAssetManager_openDir(manager, "tw2");
+    if (dir == nullptr) return false;
+
+    std::vector<std::string> names;
+    while (const char* entry = AAssetDir_getNextFileName(dir)) {
+        const std::string name = entry;
+        if (name.size() > 5 && name.compare(name.size() - 5, 5, ".data") == 0) {
+            names.push_back("tw2/" + name);
+        }
+    }
+    AAssetDir_close(dir);
+    if (names.empty()) return false;
+    std::sort(names.begin(), names.end());
+
+    app.dataSource = "bundled assets (" + std::to_string(names.size()) + " pack(s))";
+    app.packs.resize(names.size());
+    bool anyLoaded = false;
+    for (size_t i = 0; i < names.size(); ++i) {
+        AAsset* asset = AAssetManager_open(manager, names[i].c_str(), AASSET_MODE_BUFFER);
+        if (asset == nullptr) {
+            LOGE("cannot open asset %s", names[i].c_str());
+            continue;
+        }
+        const off64_t length = AAsset_getLength64(asset);
+        const void* buffer = AAsset_getBuffer(asset);
+        bool ok = false;
+        if (buffer != nullptr && length > 0) {
+            ok = app.packs[i].loadFromMemory(buffer, static_cast<size_t>(length), names[i]);
+        } else if (length > 0) {
+            std::vector<uint8_t> copy(static_cast<size_t>(length));
+            if (AAsset_read(asset, copy.data(), copy.size()) == static_cast<int>(copy.size())) {
+                ok = app.packs[i].loadFromMemory(copy.data(), copy.size(), names[i]);
+            }
+        }
+        AAsset_close(asset);
+        if (!ok) LOGE("%s: %s", names[i].c_str(), app.packs[i].error().c_str());
+        anyLoaded = anyLoaded || ok;
+    }
+    if (anyLoaded) {
+        LOGI("loaded bundled packs: %s", app.dataSource.c_str());
+        return true;
+    }
+    app.packs.clear();
+    return false;
+}
+
 void loadGameData(App& app) {
     const char* external = app.state->activity->externalDataPath;
     const char* internal = app.state->activity->internalDataPath;
@@ -370,6 +426,12 @@ void loadGameData(App& app) {
     app.reportPath = base + "/report.txt";
     mkdir(app.dataDir.c_str(), 0770);
 
+    if (loadBundledPacks(app)) {
+        collectImages(app);
+        return;
+    }
+
+    app.dataSource = "external files";
     const std::vector<std::string> paths = tw2::listPacks(app.dataDir);
     LOGI("found %zu pack(s) in %s", paths.size(), app.dataDir.c_str());
     app.packs.resize(paths.size());

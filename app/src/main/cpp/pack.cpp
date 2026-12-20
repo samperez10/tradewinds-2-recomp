@@ -32,10 +32,7 @@ constexpr uint32_t kMaxEntries = 200000u;
 
 bool Pack::load(const std::string& path) {
     path_ = path;
-    error_.clear();
-    entries_.clear();
     blob_.clear();
-    indexBytes_ = 0;
 
     FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) {
@@ -55,8 +52,28 @@ bool Pack::load(const std::string& path) {
     std::fclose(f);
     if (got != blob_.size()) {
         error_ = "short read";
+        blob_.clear();
         return false;
     }
+    return parseBlob();
+}
+
+bool Pack::loadFromMemory(const void* data, size_t size, const std::string& label) {
+    path_ = label;
+    const uint8_t* bytes = static_cast<const uint8_t*>(data);
+    if (bytes == nullptr || size == 0) {
+        blob_.clear();
+        error_ = "empty buffer";
+        return false;
+    }
+    blob_.assign(bytes, bytes + size);
+    return parseBlob();
+}
+
+bool Pack::parseBlob() {
+    error_.clear();
+    entries_.clear();
+    indexBytes_ = 0;
 
     if (readU32(blob_.data()) != kMagic) {
         error_ = "bad magic";

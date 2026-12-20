@@ -3,15 +3,17 @@
 Android port of Tradewinds 2 (Sandlot Games, 2005), built as a native ARM64
 APK by GitHub Actions and sideloaded for testing.
 
-No game data is stored in this repository or in the APK. The app reads your own
-copy of the game files at runtime, the same "bring your own assets" model the
-static-recompilation ports use.
+No game data is stored in this repository. The app reads your own copy of the
+game files, either baked into the APK at build time (`-Ptw2DataDir=...`) or left
+on the device in its external files directory — the same "bring your own assets"
+model the static-recompilation ports use. Both are handled by the same binary:
+bundled assets win, external files are the fallback.
 
 ## What works right now (milestone 1)
 
 The native shell proves the whole pipeline end to end:
 
-- locates `*.data` packs in the app's external files directory
+- loads packs from the APK assets when bundled, else from the external files dir
 - parses the pack index (magic `0xDCAC`, `name\0 + u32 offset + u32 size`)
 - verifies index + payload sizes account for the file byte for byte
 - decodes real sprites (PNG with alpha, JPG) and renders them in a paged grid
@@ -54,13 +56,32 @@ Push and open the run under **Actions → build-apk**. Every run uploads
 `v*` additionally builds a release APK, signs it with the keystore in secrets
 (falling back to a throwaway key) and attaches it to a GitHub release.
 
+### Bundling the game data
+
+Set the `TW2_DATA_URL` secret to a zip containing `TW2_00.data` and
+`TW2_01.data`. The workflow unpacks it and passes `-Ptw2DataDir`, so the APK
+carries the packs and needs no `adb push`. The staging task copies only
+`*.data`, and assets are stored with `noCompress 'data'`, so
+`AAsset_getBuffer` hands back a pointer into the APK instead of a copy.
+
+Locally the same switch works:
+
+```bash
+gradle assembleDebug -Ptw2DataDir="/path/to/Tradewinds 2"
+```
+
+Leave it unset and the APK ships without data. Committing the packs to the repo
+is deliberately not done: the assets are still Sandlot's, and a public repo or
+release artifact would redistribute them. A private repo or a build-time
+download keeps that decision yours.
+
 ## Install and test
 
 ```bash
 # grab the artifact from the run page, then
 adb install -r app-debug.apk
 
-# push your own copy of the game data (the folder holding TW2_00.data)
+# only needed when the APK was built without bundled data
 adb push "Tradewinds 2/TW2_00.data" /sdcard/Android/data/dev.vibe.tw2/files/tw2/
 adb push "Tradewinds 2/TW2_01.data" /sdcard/Android/data/dev.vibe.tw2/files/tw2/
 
@@ -69,6 +90,7 @@ adb logcat -s tw2
 adb pull /sdcard/Android/data/dev.vibe.tw2/files/report.txt
 ```
 
+`report.txt` starts with a `source:` line telling you which mode was used.
 Tap to page through the decoded sprites. A dark blue screen with content in
 logcat only means no packs were found, check the path above.
 

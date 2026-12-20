@@ -1,6 +1,8 @@
 // Host side harness: parses every pack in a directory, decodes every image and
 // fails if the index and payload sizes do not add up to the file size exactly.
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -58,6 +60,22 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Parity check for the bundled-asset path, which parses from memory.
+    int memoryMismatch = 0;
+    for (size_t i = 0; i < paths.size(); ++i) {
+        std::ifstream in(paths[i], std::ios::binary);
+        std::vector<char> raw((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+        tw2::Pack mem;
+        if (!mem.loadFromMemory(raw.data(), raw.size(), paths[i]) ||
+            mem.entries().size() != packs[i].entries().size()) {
+            std::fprintf(stderr, "memory parse mismatch: %s (%s)\n", paths[i].c_str(),
+                         mem.error().c_str());
+            ++memoryMismatch;
+        }
+    }
+    std::printf("memory path: %zu pack(s), %d mismatch(es)\n", paths.size(), memoryMismatch);
+
     int decoded = 0;
     int failed = 0;
     long long pixels = 0;
@@ -91,7 +109,7 @@ int main(int argc, char** argv) {
 
     std::printf("\ndecoded %d image(s), %d failed, %lld pixels\n%s", decoded, failed, pixels,
                 firstNames.c_str());
-    const int status = (loadErrors || accountingErrors || failed) ? 1 : 0;
+    const int status = (loadErrors || accountingErrors || memoryMismatch || failed) ? 1 : 0;
     std::printf("%s\n", status == 0 ? "PACK CHECK OK" : "PACK CHECK FAILED");
     return status;
 }
