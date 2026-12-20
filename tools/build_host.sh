@@ -9,6 +9,15 @@ workdir="${TMPDIR:-/tmp}/tw2-host"
 mkdir -p "$workdir"
 
 compiler="${CXX:-clang++}"
+
+# M2 CPU semantics suite (no game data required)
+"$compiler" -std=c++17 -O1 -Wall -Wextra \
+    -I"$root/app/src/main/cpp" \
+    "$root/tools/cpu_test.cpp" \
+    -lm -o "$workdir/cpu_test"
+"$workdir/cpu_test"
+
+# Pack parser & image decoder suite
 "$compiler" -std=c++17 -O1 \
     -I"$root/app/src/main/cpp" \
     "$root/app/src/main/cpp/pack.cpp" \

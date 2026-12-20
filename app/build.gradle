@@ -15,12 +15,16 @@ android {
         versionName '0.1.0'
 
         ndk {
-            abiFilters 'arm64-v8a', 'x86_64'
+            abiFilters 'arm64-v8a'
         }
 
         externalNativeBuild {
             cmake {
                 arguments '-DANDROID_STL=c++_static'
+                if (project.hasProperty('tw2GeneratedDir')) {
+                    arguments "-DTW2_GENERATED_DIR=${project.property('tw2GeneratedDir')}"
+                }
+                cFlags '-std=c11'
                 cppFlags '-std=c++17 -Wall -Wextra'
             }
         }
@@ -53,10 +57,10 @@ android {
         }
     }
 
-    // Stored, not deflated: PNG/OGG/JPG do not compress anyway and this lets
-    // AAsset_getBuffer return a pointer into the APK instead of a copy.
+    // Stored, not deflated: PNG/OGG/JPG/PE do not benefit and this lets
+    // AAsset_getBuffer return a direct pointer into the APK instead of a copy.
     androidResources {
-        noCompress 'data'
+        noCompress 'data', 'dat', 'exe'
     }
 }
 
@@ -64,7 +68,7 @@ def tw2DataDir = project.findProperty('tw2DataDir')
 
 tasks.register('stageTw2Assets', Copy) {
     from(tw2DataDir ?: "$buildDir/empty-tw2")
-    include '*.data'
+    include '*.data', 'default_settings.dat', 'Tradewinds2.exe'
     into layout.buildDirectory.dir('generated/tw2assets/tw2')
 }
 

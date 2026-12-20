@@ -33,30 +33,62 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      # Exercises the pack parser and stb_image on a synthetic pack, so the
-      # format code is covered on every build without shipping game data.
-      - name: Host parser check
+      # Exercises M2 CPU semantics (recomp_runtime.h) and the pack parser on a
+      # synthetic pack, so both run on every build without shipping game data.
+      - name: Host CPU semantics and parser check
         run: bash tools/build_host.sh
 
-      # Optional: bake the game packs into the APK. Set the TW2_DATA_URL secret
-      # to a zip holding TW2_00.data / TW2_01.data. Without it the APK reads
-      # the data from its external files directory instead.
-      - name: Stage game data
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-ndk26.1-${{ hashFiles('tools/lift.py', 'tools/m0_census.py', 'app/src/main/cpp/recomp_runtime.h') }}
+          restore-keys: |
+            ccache-ndk26.1-
+
+      # Optional: bake the game packs into the APK, run M0 census + M1 lifter +
+      # host OEP smoke test, and link the recompiled engine into libtw2.so.
+      # Set the TW2_DATA_URL secret to a zip holding TW2_00.data, TW2_01.data,
+      # default_settings.dat, and Tradewinds2.exe.
+      - name: Stage game data, M0 census, and M1 lift + smoke
         env:
           TW2_DATA_URL: ${{ secrets.TW2_DATA_URL }}
         run: |
           if [ -n "$TW2_DATA_URL" ]; then
-            mkdir -p .data
+            mkdir -p .data work/generated work/obj
             curl -fsSL --retry 3 -o /tmp/tw2.zip "$TW2_DATA_URL"
             unzip -j -o /tmp/tw2.zip -d .data >/dev/null
             ls -l .data
+            if [ -f .data/Tradewinds2.exe ]; then
+              sudo apt-get update -qq && sudo apt-get install -y -qq ccache clang >/dev/null
+              python3 -m pip install --quiet pefile capstone
+              python3 tools/m0_census.py .data/Tradewinds2.exe
+              python3 tools/lift.py .data/Tradewinds2.exe -o work/generated
+              # Host M1-M6 E2E test: compile lifted TUs + all 173 native shims and verify real rendered frames
+              ls work/generated/*.c | xargs -P "$(nproc)" -I{} sh -c '
+                b=$(basename "$1" .c)
+                ccache clang -std=c11 -O1 -Iapp/src/main/cpp -Iwork/generated \
+                  -Wno-unused-label -Wno-unused-variable -Wno-unused-parameter \
+                  -c "$1" -o "work/obj/$b.o"
+              ' _ {}
+              clang++ -std=c++17 -O1 -pthread -DTW2_HOST_BUILD -Iapp/src/main/cpp -Iwork/generated \
+                app/src/main/cpp/guest_arena.cpp \
+                app/src/main/cpp/win32_vfs.cpp \
+                app/src/main/cpp/win32_kernel32.cpp \
+                app/src/main/cpp/win32_user32.cpp \
+                app/src/main/cpp/gapidraw_shim.cpp \
+                app/src/main/cpp/bass_shim.cpp \
+                tools/recomp_boot_test.cpp work/obj/*.o -lm -o work/recomp_boot_test
+              timeout 45 ./work/recomp_boot_test .data --frames 12
+              echo "TW2_GEN_ARG=-Ptw2GeneratedDir=$PWD/work/generated" >> "$GITHUB_ENV"
+            fi
             echo "TW2_DATA_ARG=-Ptw2DataDir=$PWD/.data" >> "$GITHUB_ENV"
           else
             echo "TW2_DATA_URL not set: APK reads packs from external files"
           fi
 
       - name: Build debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace $TW2_DATA_ARG
+        run: gradle assembleDebug --no-daemon --stacktrace $TW2_DATA_ARG $TW2_GEN_ARG
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4

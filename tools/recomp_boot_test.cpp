@@ -1,0 +1,168 @@
+// End-to-End Host ARM64 / x86_64 Verification Runner (Milestones 3 + 4 + 6).
+// Links all 173 native imports (125 Win32 + 36 GapiDraw36 + 12 BASS12) against
+// lifted Tradewinds2.exe, boots from real OEP 0x0045CABE, verifies real rendered
+// 800x600 frames via CGapiDisplay::Flip, optionally dumps PPM frames, and exits cleanly.
+//
+// Usage:
+//   ./recomp_boot_test "/path/to/Tradewinds 2" [--dump-dir work/frames] [--frames 5]
+
+#include "bass_shim.h"
+#include "gapidraw_shim.h"
+#include "guest_arena.h"
+#include "recomp_decls.h"
+#include "recomp_imports.h"
+#include "recomp_runtime.h"
+#include "win32_vfs.h"
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wunused-function"
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
+#pragma GCC diagnostic pop
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <sys/stat.h>
+
+using namespace tw2;
+
+namespace {
+
+void writePpm(const std::string& path, const uint32_t* rgba, int w, int h) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return;
+    std::fprintf(f, "P6\n%d %d\n255\n", w, h);
+    for (int i = 0; i < w * h; ++i) {
+        uint32_t px = rgba[i];
+        uint8_t rgb[3] = {
+            static_cast<uint8_t>(px & 0xFFu),
+            static_cast<uint8_t>((px >> 8) & 0xFFu),
+            static_cast<uint8_t>((px >> 16) & 0xFFu),
+        };
+        std::fwrite(rgb, 1, 3, f);
+    }
+    std::fclose(f);
+}
+
+}  // namespace
+
+extern "C" {
+
+void tw2_cpuid(CpuContext* ctx) {
+    if (ctx->eax == 0) {
+        ctx->eax = 1;
+        ctx->ebx = 0x756e6547u;
+        ctx->edx = 0x49656e69u;
+        ctx->ecx = 0x6c65746eu;
+    } else {
+        ctx->eax = 0x00000680u;
+        ctx->ebx = 0;
+        ctx->ecx = 0;
+        ctx->edx = 0x00000001u;  // FPU present, SSE/SSE2=0
+    }
+}
+
+void tw2_import_call(CpuContext* ctx, uint32_t iat_va, const char* dll, const char* sym) {
+    const uint32_t retVa = mem_rd32(ctx->mem, ctx->esp);
+    std::fprintf(stderr, "BOOT TEST FAIL: unimplemented import %s!%s (IAT=0x%08x ret=0x%08x)\n",
+                 dll, sym, iat_va, retVa);
+    std::exit(1);
+}
+
+void tw2_unimplemented(CpuContext* ctx, uint32_t va, const char* msg) {
+    std::fprintf(stderr, "BOOT TEST TRAP at 0x%08x: %s (esp=0x%08x eax=0x%08x)\n",
+                 va, msg, ctx->esp, ctx->eax);
+    std::exit(2);
+}
+
+}  // extern "C"
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        std::fprintf(stderr, "usage: %s \"/path/to/Tradewinds 2\" [--dump-dir dir] [--frames N]\n", argv[0]);
+        return 2;
+    }
+    const std::string gameDir = argv[1];
+    std::string dumpDir;
+    uint64_t targetFrames = 6;
+    for (int i = 2; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--dump-dir") == 0 && i + 1 < argc) {
+            dumpDir = argv[++i];
+            mkdir(dumpDir.c_str(), 0755);
+        } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+            targetFrames = static_cast<uint64_t>(std::atoi(argv[++i]));
+        }
+    }
+
+    const std::string exePath = gameDir + "/Tradewinds2.exe";
+    const char* tmpEnv = std::getenv("TMPDIR");
+    const std::string saveDir = std::string(tmpEnv ? tmpEnv : "/data/data/com.termux/files/usr/tmp") + "/tw2-e2e-save";
+
+    if (!guestArena().init()) return 2;
+    if (!guestArena().loadPeFromFile(exePath)) return 2;
+    win32Runtime().configurePaths(gameDir, saveDir);
+
+    std::atomic<bool> quitSent{false};
+    std::atomic<uint64_t> maxNonBlack{0};
+
+    gapiSetFlipCallback([&](const uint32_t* rgba, int w, int h, uint64_t seq) {
+        uint64_t nonBlack = 0;
+        uint64_t sumR = 0, sumG = 0, sumB = 0;
+        const int total = w * h;
+        for (int i = 0; i < total; ++i) {
+            uint32_t px = rgba[i];
+            uint32_t r = px & 0xFFu;
+            uint32_t g = (px >> 8) & 0xFFu;
+            uint32_t b = (px >> 16) & 0xFFu;
+            if ((r | g | b) != 0) ++nonBlack;
+            sumR += r; sumG += g; sumB += b;
+        }
+        if (nonBlack > maxNonBlack.load()) maxNonBlack.store(nonBlack);
+        if (seq <= 10 || seq == targetFrames) {
+            std::printf("[E2E-FRAME] #%llu (%dx%d): nonBlack=%llu/%d (%.1f%%) avgRGB=(%llu,%llu,%llu) audio(samples=%u,streams=%u)\n",
+                        static_cast<unsigned long long>(seq), w, h,
+                        static_cast<unsigned long long>(nonBlack), total,
+                        100.0 * static_cast<double>(nonBlack) / total,
+                        static_cast<unsigned long long>(sumR / total),
+                        static_cast<unsigned long long>(sumG / total),
+                        static_cast<unsigned long long>(sumB / total),
+                        bassDecodedSamples(), bassDecodedStreams());
+        }
+        if (!dumpDir.empty() && (seq == 1 || seq == 3 || seq == targetFrames)) {
+            char fn[256];
+            std::snprintf(fn, sizeof(fn), "%s/frame_%03llu.ppm", dumpDir.c_str(),
+                          static_cast<unsigned long long>(seq));
+            writePpm(fn, rgba, w, h);
+        }
+        if (seq >= targetFrames && !quitSent.exchange(true)) {
+            Win32Msg q{};
+            q.message = 0x0012u;  // WM_QUIT
+            win32Runtime().postMessage(q);
+        }
+    });
+
+    uint32_t stackTop = 0, tebVa = 0;
+    if (!guestArena().allocThreadSlot(stackTop, tebVa)) return 2;
+
+    CpuContext ctx{};
+    ctx.mem = guestArena().base();
+    ctx.esp = stackTop;
+    ctx.fs0 = 0xFFFFFFFFu;
+    ctx.teb_self = tebVa;
+    ctx.fpu_cw = 0x027Fu;
+
+    std::printf("[E2E] Booting Tradewinds2.exe at 0x0045CABE (targetFrames=%llu)...\n",
+                static_cast<unsigned long long>(targetFrames));
+    push32(&ctx, 0xDEAD0001u);
+    sub_45cabe(&ctx);
+
+    std::printf("[E2E] Clean return! frames=%llu maxNonBlack=%llu\n",
+                static_cast<unsigned long long>(gapiFrameCount()),
+                static_cast<unsigned long long>(maxNonBlack.load()));
+    return (maxNonBlack.load() > 10000) ? 0 : 1;
+}

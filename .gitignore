@@ -6,7 +6,14 @@ local.properties
 .cxx/
 release.jks
 *.keystore
-# game data must never be committed
+# game data and generated recompilation outputs must never be committed
 *.data
+*.exe
+*.dll
+default_settings.dat
 tw2/
 .data/
+work/
+app/src/main/cpp/generated/
+__pycache__/
+*.pyc

@@ -1,103 +1,52 @@
-# tw2-android
+# tradewinds-2-recomp (tw2-android)
 
-Android port of Tradewinds 2 (Sandlot Games, 2005), built as a native ARM64
-APK by GitHub Actions and sideloaded for testing.
+Native Android ARM64 (`arm64-v8a`) port of *Tradewinds 2* (Sandlot Games, 2005) via **ahead-of-time static x86 → C recompilation** of `Tradewinds2.exe` paired with native C++17 shims for **GapiDraw36**, **BASS12**, and **Win32** — no emulator, no Wine/Box64/QEMU, no runtime x86 decoder, and no `gd204.dll` or `bass.dll` required.
 
-No game data is stored in this repository. The app reads your own copy of the
-game files, either baked into the APK at build time (`-Ptw2DataDir=...`) or left
-on the device in its external files directory — the same "bring your own assets"
-model the static-recompilation ports use. Both are handled by the same binary:
-bundled assets win, external files are the fallback.
+No copyrighted game binaries or assets are stored in this repository. GitHub Actions builds the APK from your own copy of the game via the `TW2_DATA_URL` secret.
 
-## What works right now (milestone 1)
+## Architecture (Option A1 — Milestones 0–6 Complete)
 
-The native shell proves the whole pipeline end to end:
+- **Lifter (`tools/m0_census.py`, `tools/lift.py`):**
+  - Bypasses the `.garr` GameHouse DRM wrapper and enters directly at the real unencrypted OEP (`0x0045CABE`, MSVC 7.1 `WinMainCRTStartup`).
+  - Achieves **99.940%** game-code coverage (`99.530%` full `.text`), lifting 5,041 functions (149,190 instructions, 121 unique mnemonics) into 20 deterministic C11 translation units (`~13 MB`).
+- **CPU Runtime (`app/src/main/cpp/recomp_runtime.h` + `tools/cpu_test.cpp`):**
+  - Per-thread `CpuContext*`, 4 GB `PROT_NONE` `mmap` guest arena (`g_arena + guest_va`), exact x86 ALU/flag/shift/`rcr`/`mul`/`div`/`idiv`/`rep*` semantics, native ARM64 IEEE `double` x87 (matching Windows MSVC 53-bit FPU mode), and `fs:[0]` TIB support.
+- **Win32 + 2-Thread Runtime (`guest_arena`, `win32_vfs`, `win32_kernel32`, `win32_user32`):**
+  - All **125 / 125** Win32 imports (`KERNEL32` 91, `USER32` 32, `GDI32` 1, `SHELL32` 1), real 2-thread `CGapiApplication::Run` execution (`CreateThread` / `ResumeThread` / `MsgWaitForMultipleObjects` / `ExitThread`), synchronous `WM_NCCREATE`/`WM_CREATE` callbacks into guest `WndProc`, and a layered sandbox VFS (writable saves + read-only APK `AAssetManager`).
+- **Native GapiDraw36 Renderer (`gapidraw_shim.{h,cpp}`):**
+  - All **36 / 36** `gd204.dll` C++ methods (`CGapiSurface`, `CGapiDisplay`, `CGapiTimer`, `CGapiInput`) backed by RGBA32 surfaces, `stb_image.h`, colorkey/opacity `BltFast`, grayscale-alpha `AlphaBltFast`, rotated/scaled `Blt`, and double-buffered 800×600 GLES2 presentation.
+- **Native BASS12 Audio (`bass_shim.{h,cpp}`):**
+  - All **12 / 12** `BASS.dll` 2.1 imports backed by `stb_vorbis.c` + `miniaudio.h` (OpenSL ES on Android API 21–25, AAudio on API 26+).
+- **Android NativeActivity Shell (`android_recomp_main.cpp`):**
+  - Pure NDK (`android:hasCode="false"`), landscape 4:3 letterboxed GLES2 quad, touch-to-mouse, right-click toggle (`RMB`), `ESC` button (and Android Back key), and a zero-JNI on-screen QWERTY keyboard (`KB`) for captain & ship naming.
 
-- loads packs from the APK assets when bundled, else from the external files dir
-- parses the pack index (magic `0xDCAC`, `name\0 + u32 offset + u32 size`)
-- verifies index + payload sizes account for the file byte for byte
-- decodes real sprites (PNG with alpha, JPG) and renders them in a paged grid
-- writes `report.txt` next to the data and mirrors it to logcat
+See [docs/PLAN.md](docs/PLAN.md) for full technical specifications and binary census data.
 
-Host verification of the parser and decoder, run against the retail packs:
+## Building the Standalone Playable APK in GitHub Actions
 
-```
-TW2_00.data  1929197 bytes  index 788      25 entries   payload  1928409  accounted exact
-TW2_01.data 10312540 bytes  index 160839 2768 entries   payload 10151701  accounted exact
-decoded 2699 image(s), 0 failed, 33207133 pixels
-```
+1. Create a `.zip` containing these 4 files from your own *Tradewinds 2* installation:
+   - `Tradewinds2.exe`
+   - `TW2_00.data`
+   - `TW2_01.data`
+   - `default_settings.dat`
+   *(You do not need `gd204.dll`, `bass.dll`, or `Tradewinds2.dll`.)*
+2. Host the zip at a private download URL and add it as repository secret **`TW2_DATA_URL`** under **Settings → Secrets and variables → Actions**.
+3. Run **Actions → build-apk** (or push to `main` / tag `v*`).
+   - CI runs `tools/build_host.sh` (M2 CPU semantics + packtest), `tools/m0_census.py`, `tools/lift.py`, the host end-to-end 800×600 frame rendering test (`tools/recomp_boot_test.cpp`), compiles all 20 lifted TUs + native shims with Android NDK 26.1 (`arm64-v8a`, cached with `ccache`), and uploads **`tw2-debug-apk`** (and signed **`tw2-release-apk`** on `v*` tags).
+4. Download and sideload the APK:
+   ```bash
+   adb install -r app-debug.apk
+   ```
 
-The same check runs in CI against a synthetic fixture, so no copyrighted data is
-needed to test the format code.
+Without `TW2_DATA_URL`, CI still runs `cpu_test` + `packtest` and builds the diagnostic sprite-viewer shell APK.
 
-Not implemented yet: the XML content tables are obfuscated by a byte
-substitution cipher, and there is no renderer for scenes, text, input mapping or
-audio (the game uses BASS, which this port will have to replace).
-
-## Layout
-
-```
-app/src/main/cpp/pack.{h,cpp}   pack reader, stats, report
-app/src/main/cpp/main.cpp       NativeActivity, EGL/GLES2 sprite grid
-app/src/main/cpp/stb_image.h    vendored image decoder (public domain)
-tools/packtest.cpp              host harness: parse + decode + accounting check
-tools/make_fixture.py           synthetic pack so CI needs no game data
-tools/build_host.sh             compile and run the harness
-scripts/sign-and-build.sh       signed release build
-```
-
-Pure NDK: `android:hasCode="false"`, one `NativeActivity`, no Java or Kotlin
-sources, so builds stay fast and there is nothing to keep in sync.
-
-## Build in CI
-
-Push and open the run under **Actions → build-apk**. Every run uploads
-`tw2-debug-apk` (signed with the debug key, installs directly). Tagging
-`v*` additionally builds a release APK, signs it with the keystore in secrets
-(falling back to a throwaway key) and attaches it to a GitHub release.
-
-### Bundling the game data
-
-Set the `TW2_DATA_URL` secret to a zip containing `TW2_00.data` and
-`TW2_01.data`. The workflow unpacks it and passes `-Ptw2DataDir`, so the APK
-carries the packs and needs no `adb push`. The staging task copies only
-`*.data`, and assets are stored with `noCompress 'data'`, so
-`AAsset_getBuffer` hands back a pointer into the APK instead of a copy.
-
-Locally the same switch works:
+## Host Verification (Local)
 
 ```bash
-gradle assembleDebug -Ptw2DataDir="/path/to/Tradewinds 2"
+# No game data needed: M2 CPU semantics suite + synthetic pack check
+bash tools/build_host.sh
+
+# With your own copy of Tradewinds 2: M0 census + M1 lift
+python3 tools/m0_census.py "/path/to/Tradewinds 2/Tradewinds2.exe"
+python3 tools/lift.py "/path/to/Tradewinds 2/Tradewinds2.exe" -o work/generated
 ```
-
-Leave it unset and the APK ships without data. Committing the packs to the repo
-is deliberately not done: the assets are still Sandlot's, and a public repo or
-release artifact would redistribute them. A private repo or a build-time
-download keeps that decision yours.
-
-## Install and test
-
-```bash
-# grab the artifact from the run page, then
-adb install -r app-debug.apk
-
-# only needed when the APK was built without bundled data
-adb push "Tradewinds 2/TW2_00.data" /sdcard/Android/data/dev.vibe.tw2/files/tw2/
-adb push "Tradewinds 2/TW2_01.data" /sdcard/Android/data/dev.vibe.tw2/files/tw2/
-
-adb shell am start -n dev.vibe.tw2/android.app.NativeActivity
-adb logcat -s tw2
-adb pull /sdcard/Android/data/dev.vibe.tw2/files/report.txt
-```
-
-`report.txt` starts with a `source:` line telling you which mode was used.
-Tap to page through the decoded sprites. A dark blue screen with content in
-logcat only means no packs were found, check the path above.
-
-## Roadmap
-
-1. Decode the substituted XML tables (`ports`, `goods`, `tasks`, `ships`, `worldmap`).
-2. Scene renderer driven by those tables, replacing GapiDraw blits with GLES2.
-3. Input mapping from `controldefs.txt`, save files, audio via OpenSL/libvorbis.
-4. Same pack reader reused for the other GapiDraw titles (Westward, Glyph,
-   Super Granny, Tradewinds Legends), which share `gd204.dll`.

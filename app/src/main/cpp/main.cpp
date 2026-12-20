@@ -38,6 +38,8 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
+#ifndef TW2_HAS_RECOMP
+
 namespace {
 
 constexpr int kPageSize = 24;
@@ -516,3 +518,5 @@ void android_main(android_app* state) {
 
     destroyGl(app);
 }
+
+#endif  // !TW2_HAS_RECOMP
