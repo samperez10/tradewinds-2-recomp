@@ -90,12 +90,15 @@ int main(int argc, char** argv) {
     const std::string gameDir = argv[1];
     std::string dumpDir;
     uint64_t targetFrames = 6;
+    bool memAssets = false;
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--dump-dir") == 0 && i + 1 < argc) {
             dumpDir = argv[++i];
             mkdir(dumpDir.c_str(), 0755);
         } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             targetFrames = static_cast<uint64_t>(std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--mem-assets") == 0) {
+            memAssets = true;
         }
     }
 
@@ -104,8 +107,32 @@ int main(int argc, char** argv) {
     const std::string saveDir = std::string(tmpEnv ? tmpEnv : "/data/data/com.termux/files/usr/tmp") + "/tw2-e2e-save";
 
     if (!guestArena().init()) return 2;
-    if (!guestArena().loadPeFromFile(exePath)) return 2;
-    win32Runtime().configurePaths(gameDir, saveDir);
+    if (memAssets) {
+        // Mirror Android APK execution: preload the 4 APK asset files into Win32Runtime's
+        // zero-copy asset cache and run with an empty dataDir.
+        const char* kAssets[] = {"Tradewinds2.exe", "TW2_00.data", "TW2_01.data", "default_settings.dat"};
+        for (const char* nm : kAssets) {
+            std::string p = gameDir + "/" + nm;
+            FILE* f = std::fopen(p.c_str(), "rb");
+            if (!f) {
+                std::fprintf(stderr, "BOOT TEST FAIL: missing asset %s\n", p.c_str());
+                return 2;
+            }
+            std::fseek(f, 0, SEEK_END);
+            long sz = std::ftell(f);
+            std::fseek(f, 0, SEEK_SET);
+            std::vector<uint8_t> buf(static_cast<size_t>(sz));
+            if (sz > 0) (void)std::fread(buf.data(), 1, static_cast<size_t>(sz), f);
+            std::fclose(f);
+            win32Runtime().preloadAsset(nm, buf.data(), buf.size());
+        }
+        auto exeBuf = win32Runtime().findCachedAsset("Tradewinds2.exe");
+        if (!exeBuf || !guestArena().loadPeFromBytes(exeBuf->data(), exeBuf->size())) return 2;
+        win32Runtime().configurePaths("", saveDir);
+    } else {
+        if (!guestArena().loadPeFromFile(exePath)) return 2;
+        win32Runtime().configurePaths(gameDir, saveDir);
+    }
 
     std::atomic<bool> quitSent{false};
     std::atomic<uint64_t> maxNonBlack{0};

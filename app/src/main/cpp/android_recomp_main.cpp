@@ -1,7 +1,8 @@
 // Milestone 5: Android NativeActivity shell for statically recompiled Tradewinds 2.
 // Boots Tradewinds2.exe in a 4 GB GuestArena, presents the 800x600 GapiDraw36
-// backbuffer via GLES2 (4:3 letterboxed), maps touch to Win32 mouse messages,
-// and provides a zero-JNI on-screen touch keyboard + RMB/ESC HUD buttons.
+// backbuffer via GLES2 (always-on edge-to-edge fullscreen), maps touch to Win32
+// mouse messages (with double-tap), and provides an on-screen touch keyboard +
+// RMB/ESC HUD buttons.
 
 #include "bass_shim.h"
 #include "gapidraw_shim.h"
@@ -17,6 +18,7 @@
 #include <android/log.h>
 #include <android/looper.h>
 #include <android/native_activity.h>
+#include <android/window.h>
 
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
@@ -24,26 +26,133 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <mutex>
+#include <signal.h>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
+#include <ucontext.h>
+#include <unistd.h>
 #include <vector>
 
 #define LOG_TAG "tw2"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 namespace {
 
-constexpr uint32_t kWmKeyDown     = 0x0100u;
-constexpr uint32_t kWmKeyUp       = 0x0101u;
-constexpr uint32_t kWmMouseMove   = 0x0200u;
-constexpr uint32_t kWmLButtonDown = 0x0201u;
-constexpr uint32_t kWmLButtonUp   = 0x0202u;
-constexpr uint32_t kWmRButtonDown = 0x0204u;
-constexpr uint32_t kWmRButtonUp   = 0x0205u;
-constexpr uint32_t kWmQuit        = 0x0012u;
+std::mutex g_logMu;
+int g_bootLogFd = -1;
+
+void bootLogWrite(int prio, const char* fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = std::vsnprintf(buf, sizeof(buf) - 2, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if (n >= static_cast<int>(sizeof(buf) - 2)) n = static_cast<int>(sizeof(buf) - 2);
+    buf[n] = '\0';
+    __android_log_print(prio, LOG_TAG, "%s", buf);
+    buf[n] = '\n';
+    std::lock_guard<std::mutex> lk(g_logMu);
+    if (g_bootLogFd >= 0) {
+        (void)write(g_bootLogFd, buf, static_cast<size_t>(n + 1));
+    }
+}
+
+#define LOGI(...) bootLogWrite(ANDROID_LOG_INFO, __VA_ARGS__)
+#define LOGE(...) bootLogWrite(ANDROID_LOG_ERROR, __VA_ARGS__)
+
+void writeHexFd(int fd, uint64_t v) {
+    char out[18];
+    out[0] = '0';
+    out[1] = 'x';
+    const char* hex = "0123456789abcdef";
+    for (int i = 0; i < 16; ++i) {
+        out[2 + i] = hex[(v >> ((15 - i) * 4)) & 0xFu];
+    }
+    (void)write(fd, out, 18);
+}
+
+void crashSignalHandler(int sig, siginfo_t* info, void* uctx) {
+    const int fd = g_bootLogFd;
+    if (fd >= 0) {
+        const char hdr[] = "CRASH SIGNAL=";
+        (void)write(fd, hdr, sizeof(hdr) - 1);
+        writeHexFd(fd, static_cast<uint64_t>(sig));
+        if (info) {
+            const char a[] = " addr=";
+            (void)write(fd, a, sizeof(a) - 1);
+            writeHexFd(fd, reinterpret_cast<uintptr_t>(info->si_addr));
+        }
+#if defined(__aarch64__)
+        if (uctx) {
+            const auto* uc = static_cast<const ucontext_t*>(uctx);
+            const char p[] = " pc=";
+            (void)write(fd, p, sizeof(p) - 1);
+            writeHexFd(fd, static_cast<uint64_t>(uc->uc_mcontext.pc));
+        }
+#endif
+        (void)write(fd, "\n", 1);
+    }
+    struct sigaction dfl {};
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(sig, &dfl, nullptr);
+    raise(sig);
+}
+
+void installCrashHandlers() {
+    struct sigaction sa {};
+    sa.sa_sigaction = crashSignalHandler;
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    const int sigs[] = {SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE};
+    for (int s : sigs) {
+        sigaction(s, &sa, nullptr);
+    }
+}
+
+void mkdirRecursive(const std::string& dir) {
+    if (dir.empty()) return;
+    struct stat st {};
+    if (stat(dir.c_str(), &st) == 0) return;
+    size_t pos = 0;
+    while ((pos = dir.find('/', pos + 1)) != std::string::npos) {
+        mkdir(dir.substr(0, pos).c_str(), 0770);
+    }
+    mkdir(dir.c_str(), 0770);
+}
+
+void initBootLog(ANativeActivity* activity) {
+    const char* ext = activity ? activity->externalDataPath : nullptr;
+    const char* intl = activity ? activity->internalDataPath : nullptr;
+    std::string dir = ext ? std::string(ext) : (intl ? std::string(intl) : "");
+    if (dir.empty()) return;
+    mkdirRecursive(dir);
+    std::string path = dir + "/boot.log";
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0664);
+    if (fd >= 0) {
+        std::lock_guard<std::mutex> lk(g_logMu);
+        if (g_bootLogFd >= 0) close(g_bootLogFd);
+        g_bootLogFd = fd;
+    }
+    installCrashHandlers();
+}
+
+constexpr uint32_t kWmKeyDown       = 0x0100u;
+constexpr uint32_t kWmKeyUp         = 0x0101u;
+constexpr uint32_t kWmMouseMove     = 0x0200u;
+constexpr uint32_t kWmLButtonDown   = 0x0201u;
+constexpr uint32_t kWmLButtonUp     = 0x0202u;
+constexpr uint32_t kWmLButtonDblClk = 0x0203u;
+constexpr uint32_t kWmRButtonDown   = 0x0204u;
+constexpr uint32_t kWmRButtonUp     = 0x0205u;
+constexpr uint32_t kWmQuit          = 0x0012u;
 
 const char* kVertSrc =
     "attribute vec2 a_pos;\n"
@@ -112,7 +221,7 @@ struct RecompApp {
     int winW = 0;
     int winH = 0;
 
-    // 4:3 letterboxed viewport in screen pixels (top-left origin)
+    // Always-on edge-to-edge fullscreen viewport in screen pixels (top-left origin)
     int vpX = 0, vpY = 0, vpW = 800, vpH = 600;
 
     GLuint texProg = 0;
@@ -130,6 +239,10 @@ struct RecompApp {
     bool hudDirty = true;
     bool pointerDown = false;
     bool pointerWasRight = false;
+
+    uint32_t lastTapMs = 0;
+    int lastTapX = -1000;
+    int lastTapY = -1000;
 
     std::vector<TouchKey> kbKeys;
     std::thread gameThread;
@@ -250,17 +363,11 @@ GLuint linkProgram(const char* vsSrc, const char* fsSrc) {
 
 void computeViewport(RecompApp& app) {
     if (app.winW <= 0 || app.winH <= 0) return;
-    const float targetAspect = 800.0f / 600.0f;
-    const float screenAspect = static_cast<float>(app.winW) / static_cast<float>(app.winH);
-    if (screenAspect >= targetAspect) {
-        app.vpH = app.winH;
-        app.vpW = static_cast<int>(app.winH * targetAspect + 0.5f);
-    } else {
-        app.vpW = app.winW;
-        app.vpH = static_cast<int>(app.winW / targetAspect + 0.5f);
-    }
-    app.vpX = (app.winW - app.vpW) / 2;
-    app.vpY = (app.winH - app.vpH) / 2;
+    // Always fill the entire screen edge-to-edge (no black bars).
+    app.vpX = 0;
+    app.vpY = 0;
+    app.vpW = app.winW;
+    app.vpH = app.winH;
 }
 
 void rebuildHudTexture(RecompApp& app) {
@@ -299,28 +406,57 @@ void rebuildHudTexture(RecompApp& app) {
 
 bool initGl(RecompApp& app) {
     app.display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    if (app.display == EGL_NO_DISPLAY) return false;
-    if (!eglInitialize(app.display, nullptr, nullptr)) return false;
+    if (app.display == EGL_NO_DISPLAY) {
+        LOGE("eglGetDisplay failed");
+        return false;
+    }
+    if (!eglInitialize(app.display, nullptr, nullptr)) {
+        LOGE("eglInitialize failed");
+        return false;
+    }
 
-    const EGLint cfgAttribs[] = {
+    const EGLint cfgAttribsRgba[] = {
         EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
         EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
         EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
         EGL_NONE
     };
+    const EGLint cfgAttribsRgb[] = {
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+        EGL_NONE
+    };
+    const EGLint cfgAttribsMin[] = {
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_NONE
+    };
     EGLConfig cfg = nullptr;
     EGLint num = 0;
-    if (!eglChooseConfig(app.display, cfgAttribs, &cfg, 1, &num) || num == 0) return false;
+    if ((!eglChooseConfig(app.display, cfgAttribsRgba, &cfg, 1, &num) || num == 0) &&
+        (!eglChooseConfig(app.display, cfgAttribsRgb, &cfg, 1, &num) || num == 0) &&
+        (!eglChooseConfig(app.display, cfgAttribsMin, &cfg, 1, &num) || num == 0)) {
+        LOGE("eglChooseConfig failed (all fallbacks)");
+        return false;
+    }
 
     app.surface = eglCreateWindowSurface(app.display, cfg, app.state->window, nullptr);
     const EGLint ctxAttribs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
     app.context = eglCreateContext(app.display, cfg, EGL_NO_CONTEXT, ctxAttribs);
-    if (app.surface == EGL_NO_SURFACE || app.context == EGL_NO_CONTEXT) return false;
-    if (!eglMakeCurrent(app.display, app.surface, app.surface, app.context)) return false;
+    if (app.surface == EGL_NO_SURFACE || app.context == EGL_NO_CONTEXT) {
+        LOGE("eglCreateWindowSurface/Context failed");
+        return false;
+    }
+    if (!eglMakeCurrent(app.display, app.surface, app.surface, app.context)) {
+        LOGE("eglMakeCurrent failed");
+        return false;
+    }
 
     eglQuerySurface(app.display, app.surface, EGL_WIDTH, &app.winW);
     eglQuerySurface(app.display, app.surface, EGL_HEIGHT, &app.winH);
     computeViewport(app);
+    LOGI("initGl OK: surface=%dx%d", app.winW, app.winH);
 
     app.texProg = linkProgram(kVertSrc, kFragSrc);
     app.texAttrPos = glGetAttribLocation(app.texProg, "a_pos");
@@ -388,7 +524,18 @@ void drawTexturedQuad(const RecompApp& app, GLuint tex, float x0, float y0, floa
 }
 
 void renderFrame(RecompApp& app) {
-    if (app.display == EGL_NO_DISPLAY) return;
+    if (app.display == EGL_NO_DISPLAY || app.surface == EGL_NO_SURFACE) return;
+
+    EGLint curW = 0, curH = 0;
+    eglQuerySurface(app.display, app.surface, EGL_WIDTH, &curW);
+    eglQuerySurface(app.display, app.surface, EGL_HEIGHT, &curH);
+    if (curW > 0 && curH > 0 && (curW != app.winW || curH != app.winH)) {
+        app.winW = curW;
+        app.winH = curH;
+        computeViewport(app);
+        LOGI("Surface resized to %dx%d", app.winW, app.winH);
+    }
+    if (app.winW <= 0 || app.winH <= 0) return;
 
     if (tw2::gapiCopyFrontBuffer(app.snap, app.uploadedSeq) && !app.snap.rgba.empty()) {
         glBindTexture(GL_TEXTURE_2D, app.frameTex);
@@ -399,16 +546,12 @@ void renderFrame(RecompApp& app) {
     if (app.hudDirty) rebuildHudTexture(app);
 
     glViewport(0, 0, app.winW, app.winH);
-    glClearColor(0.02f, 0.03f, 0.05f, 1.0f);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     glDisable(GL_BLEND);
 
-    // 4:3 letterboxed game quad in NDC
-    const float gx0 = (2.0f * app.vpX / app.winW) - 1.0f;
-    const float gx1 = (2.0f * (app.vpX + app.vpW) / app.winW) - 1.0f;
-    const float gy0 = 1.0f - (2.0f * app.vpY / app.winH);
-    const float gy1 = 1.0f - (2.0f * (app.vpY + app.vpH) / app.winH);
-    drawTexturedQuad(app, app.frameTex, gx0, gy0, gx1, gy1);
+    // Edge-to-edge fullscreen game quad
+    drawTexturedQuad(app, app.frameTex, -1.0f, 1.0f, 1.0f, -1.0f);
 
     // Alpha-blended HUD & virtual keyboard overlay
     glEnable(GL_BLEND);
@@ -445,28 +588,25 @@ bool startGuestEngine(RecompApp& app) {
     const char* intl = app.state->activity->internalDataPath;
     const std::string dataDir = (ext ? std::string(ext) : (intl ? std::string(intl) : "")) + "/tw2";
     const std::string saveDir = (intl ? std::string(intl) : (ext ? std::string(ext) : "")) + "/tw2_save";
-    mkdir(dataDir.c_str(), 0770);
-    mkdir(saveDir.c_str(), 0770);
+    mkdirRecursive(dataDir);
+    mkdirRecursive(saveDir);
+    LOGI("startGuestEngine: dataDir=%s saveDir=%s", dataDir.c_str(), saveDir.c_str());
 
     if (!tw2::guestArena().init()) {
         LOGE("GuestArena::init failed");
         return false;
     }
+    LOGI("GuestArena initialized (4 GB reserved)");
 
-    // Load Tradewinds2.exe from APK assets/tw2/ first, fallback to external dataDir.
+    // Preload APK assets/tw2/* once into zero-copy shared cache, then load Tradewinds2.exe.
     bool loadedPe = false;
     AAssetManager* mgr = app.state->activity->assetManager;
     if (mgr != nullptr) {
         tw2::win32Runtime().setAssetManager(mgr);
-        AAsset* a = AAssetManager_open(mgr, "tw2/Tradewinds2.exe", AASSET_MODE_BUFFER);
-        if (a != nullptr) {
-            off_t sz = AAsset_getLength(a);
-            const void* buf = AAsset_getBuffer(a);
-            if (buf && sz > 0) {
-                loadedPe = tw2::guestArena().loadPeFromBytes(static_cast<const uint8_t*>(buf),
-                                                             static_cast<size_t>(sz));
-            }
-            AAsset_close(a);
+        if (auto exeBuf = tw2::win32Runtime().findCachedAsset("Tradewinds2.exe")) {
+            loadedPe = tw2::guestArena().loadPeFromBytes(exeBuf->data(), exeBuf->size());
+            LOGI("Loaded Tradewinds2.exe from cached APK asset (%zu bytes) -> %d",
+                 exeBuf->size(), loadedPe ? 1 : 0);
         }
     }
     if (!loadedPe) {
@@ -504,14 +644,27 @@ void handleCmd(android_app* state, int32_t cmd) {
     switch (cmd) {
         case APP_CMD_INIT_WINDOW:
             if (state->window != nullptr) {
-                initGl(*app);
-                startGuestEngine(*app);
+                ANativeActivity_setWindowFlags(
+                    state->activity, AWINDOW_FLAG_FULLSCREEN | AWINDOW_FLAG_KEEP_SCREEN_ON, 0);
+                if (initGl(*app)) {
+                    startGuestEngine(*app);
+                }
+            }
+            break;
+        case APP_CMD_WINDOW_RESIZED:
+        case APP_CMD_CONFIG_CHANGED:
+            if (app->display != EGL_NO_DISPLAY && app->surface != EGL_NO_SURFACE) {
+                eglQuerySurface(app->display, app->surface, EGL_WIDTH, &app->winW);
+                eglQuerySurface(app->display, app->surface, EGL_HEIGHT, &app->winH);
+                computeViewport(*app);
             }
             break;
         case APP_CMD_TERM_WINDOW:
             destroyGl(*app);
             break;
         case APP_CMD_GAINED_FOCUS:
+            ANativeActivity_setWindowFlags(
+                state->activity, AWINDOW_FLAG_FULLSCREEN | AWINDOW_FLAG_KEEP_SCREEN_ON, 0);
             tw2::bassSetPaused(false);
             break;
         case APP_CMD_LOST_FOCUS:
@@ -596,9 +749,22 @@ int32_t handleInput(android_app* state, AInputEvent* event) {
     if (action == AMOTION_EVENT_ACTION_DOWN) {
         app->pointerDown = true;
         app->pointerWasRight = app->rightClickMode;
+        const uint32_t nowMs = tw2::Win32Runtime::tickCountMs();
+        const bool isDblClick = !app->pointerWasRight &&
+                                (nowMs - app->lastTapMs <= 320u) &&
+                                (std::abs(lx - app->lastTapX) <= 32) &&
+                                (std::abs(ly - app->lastTapY) <= 32);
+        app->lastTapMs = nowMs;
+        app->lastTapX = lx;
+        app->lastTapY = ly;
+
         postMouse(kWmMouseMove, lx, ly, 0u);
         postMouse(app->pointerWasRight ? kWmRButtonDown : kWmLButtonDown,
                   lx, ly, app->pointerWasRight ? 2u : 1u);
+        if (isDblClick) {
+            postMouse(kWmLButtonDblClk, lx, ly, 1u);
+            app->lastTapMs = 0;  // avoid triple-tap re-triggering immediately
+        }
         return 1;
     }
     if (action == AMOTION_EVENT_ACTION_MOVE && app->pointerDown) {
@@ -621,6 +787,8 @@ int32_t handleInput(android_app* state, AInputEvent* event) {
 }  // namespace
 
 void android_main(android_app* state) {
+    initBootLog(state->activity);
+    LOGI("android_main entered");
     RecompApp app;
     app.state = state;
     buildKeyboardLayout(app);

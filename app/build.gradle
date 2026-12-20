@@ -50,10 +50,12 @@ android {
         }
     }
 
-    // Packs staged here by stageTw2Assets when -Ptw2DataDir is supplied.
+    // Packs staged here by stageTw2Assets when -Ptw2DataDir is supplied,
+    // and launcher icons staged by stageTw2Icons (extracted or fallback).
     sourceSets {
         main {
             assets.srcDirs += "$buildDir/generated/tw2assets"
+            res.srcDirs += "$buildDir/generated/tw2res"
         }
     }
 
@@ -65,6 +67,7 @@ android {
 }
 
 def tw2DataDir = project.findProperty('tw2DataDir')
+def tw2ResDir = project.findProperty('tw2ResDir')
 
 tasks.register('stageTw2Assets', Copy) {
     from(tw2DataDir ?: "$buildDir/empty-tw2")
@@ -72,6 +75,11 @@ tasks.register('stageTw2Assets', Copy) {
     into layout.buildDirectory.dir('generated/tw2assets/tw2')
 }
 
+tasks.register('stageTw2Icons', Sync) {
+    from(tw2ResDir ?: file('src/main/res-fallback'))
+    into layout.buildDirectory.dir('generated/tw2res')
+}
+
 tasks.named('preBuild').configure {
-    dependsOn 'stageTw2Assets'
+    dependsOn 'stageTw2Assets', 'stageTw2Icons'
 }

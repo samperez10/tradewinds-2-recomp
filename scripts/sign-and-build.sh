@@ -28,6 +28,7 @@ fi
 gradle assembleRelease --no-daemon --stacktrace \
     ${TW2_DATA_ARG:-} \
     ${TW2_GEN_ARG:-} \
+    ${TW2_RES_ARG:-} \
     "-Pandroid.injected.signing.store.file=$root/release.jks" \
     "-Pandroid.injected.signing.store.password=$keystore_password" \
     "-Pandroid.injected.signing.key.alias=$key_alias" \

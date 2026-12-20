@@ -59,4 +59,5 @@ if(TARGET tw2_recomp)
 endif()
 
 # NativeActivity entry point is only kept if something references it.
-set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -u ANativeActivity_onCreate")
+# Enforce 16 KB ELF LOAD alignment for Android 15+/16 devices.
+set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -u ANativeActivity_onCreate -Wl,-z,max-page-size=16384")

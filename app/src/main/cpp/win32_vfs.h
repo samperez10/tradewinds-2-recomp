@@ -40,7 +40,7 @@ struct FindItem {
 
 struct Win32File {
     FILE* fp = nullptr;
-    std::vector<uint8_t> memBuf;  // Used for read-only APK assets
+    std::shared_ptr<const std::vector<uint8_t>> memBuf;  // Shared zero-copy APK asset buffer
     size_t memPos = 0;
     bool isMem = false;
     bool writable = false;
@@ -112,8 +112,10 @@ struct HandleEntry {
 class Win32Runtime {
 public:
     void configurePaths(const std::string& dataDir, const std::string& saveDir);
+    void preloadAsset(const std::string& name, const uint8_t* data, size_t size);
+    std::shared_ptr<const std::vector<uint8_t>> findCachedAsset(const std::string& relPath) const;
 #if defined(__ANDROID__) && !defined(TW2_HOST_BUILD)
-    void setAssetManager(AAssetManager* mgr) { assetMgr_ = mgr; }
+    void setAssetManager(AAssetManager* mgr);
 #endif
 
     // Normalize a guest Windows path to a relative sandbox filename/subpath.
@@ -196,10 +198,16 @@ private:
     bool isHandleSignaledLocked(uint32_t h, bool consumeAutoReset);
     std::string resolveExistingHostFile(const std::string& dir, const std::string& relPath) const;
 
+    struct CachedAsset {
+        std::string origName;
+        std::shared_ptr<const std::vector<uint8_t>> data;
+    };
+
     mutable std::mutex vfsMu_;
     std::string dataDir_;
     std::string saveDir_;
     std::string currentDir_ = "C:\\TW2";
+    std::unordered_map<std::string, CachedAsset> assetCache_;
 #if defined(__ANDROID__) && !defined(TW2_HOST_BUILD)
     AAssetManager* assetMgr_ = nullptr;
 #endif

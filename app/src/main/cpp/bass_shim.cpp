@@ -90,7 +90,10 @@ struct BassEngine {
     std::atomic<uint32_t> statSamples{0};
     std::atomic<uint32_t> statStreams{0};
 
+    std::vector<float> mixTmp = std::vector<float>(4096, 0.0f);
+
 #ifndef TW2_HOST_BUILD
+    std::mutex deviceMu;
     ma_device device{};
     bool deviceStarted = false;
 #endif
@@ -102,7 +105,9 @@ struct BassEngine {
         if (paused.load(std::memory_order_relaxed)) return;
 
         std::lock_guard<std::mutex> lk(mu);
-        std::vector<float> tmp(static_cast<size_t>(frameCount) * 2u);
+        const size_t need = static_cast<size_t>(frameCount) * 2u;
+        if (mixTmp.size() < need) mixTmp.resize(need);
+        auto& tmp = mixTmp;
 
         for (auto& kv : voices) {
             auto& v = kv.second;
@@ -273,16 +278,22 @@ extern "C" {
 void imp_BASS_BASS_Init(CpuContext* ctx) {
     uint32_t freq = w32_arg(ctx, 1);
     BassEngine& eng = bass();
-    std::lock_guard<std::mutex> lk(eng.mu);
-    eng.outRate = (freq >= 8000u && freq <= 96000u) ? freq : 44100u;
-    eng.initialized = true;
-    eng.lastErr = 0u;
+    uint32_t rate = (freq >= 8000u && freq <= 96000u) ? freq : 44100u;
+    {
+        std::lock_guard<std::mutex> lk(eng.mu);
+        eng.outRate = rate;
+        eng.initialized = true;
+        eng.lastErr = 0u;
+    }
 #ifndef TW2_HOST_BUILD
+    // Never hold eng.mu across ma_device_start: Android's audio thread invokes
+    // maDataCallback -> mixFrames -> locks eng.mu immediately on startup.
+    std::lock_guard<std::mutex> dlk(eng.deviceMu);
     if (!eng.deviceStarted) {
         ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
         cfg.playback.format = ma_format_f32;
         cfg.playback.channels = 2;
-        cfg.sampleRate = eng.outRate;
+        cfg.sampleRate = rate;
         cfg.dataCallback = maDataCallback;
         if (ma_device_init(nullptr, &cfg, &eng.device) == MA_SUCCESS) {
             if (ma_device_start(&eng.device) == MA_SUCCESS) {
@@ -299,9 +310,12 @@ void imp_BASS_BASS_Init(CpuContext* ctx) {
 void imp_BASS_BASS_Free(CpuContext* ctx) {
     BassEngine& eng = bass();
 #ifndef TW2_HOST_BUILD
-    if (eng.deviceStarted) {
-        ma_device_uninit(&eng.device);
-        eng.deviceStarted = false;
+    {
+        std::lock_guard<std::mutex> dlk(eng.deviceMu);
+        if (eng.deviceStarted) {
+            ma_device_uninit(&eng.device);
+            eng.deviceStarted = false;
+        }
     }
 #endif
     std::lock_guard<std::mutex> lk(eng.mu);

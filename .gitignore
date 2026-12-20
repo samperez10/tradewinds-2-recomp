@@ -11,7 +11,7 @@ release.jks
 *.exe
 *.dll
 default_settings.dat
-tw2/
+/tw2/
 .data/
 work/
 app/src/main/cpp/generated/

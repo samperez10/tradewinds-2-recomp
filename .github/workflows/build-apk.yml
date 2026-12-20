@@ -70,6 +70,7 @@ jobs:
               python3 -m pip install --quiet pefile capstone
               python3 tools/m0_census.py .data/Tradewinds2.exe
               python3 tools/lift.py .data/Tradewinds2.exe -o work/generated
+              python3 tools/extract_icon.py .data/Tradewinds2.exe -o work/res
               # Host M1-M6 E2E test: compile lifted TUs + all 173 native shims and verify real rendered frames
               ls work/generated/*.c | xargs -P "$(nproc)" -I{} sh -c '
                 b=$(basename "$1" .c)
@@ -85,8 +86,9 @@ jobs:
                 app/src/main/cpp/gapidraw_shim.cpp \
                 app/src/main/cpp/bass_shim.cpp \
                 tools/recomp_boot_test.cpp work/obj/*.o -lm -o work/recomp_boot_test
-              timeout 45 ./work/recomp_boot_test .data --frames 12
+              timeout 45 ./work/recomp_boot_test .data --mem-assets --frames 12
               echo "TW2_GEN_ARG=-Ptw2GeneratedDir=$PWD/work/generated" >> "$GITHUB_ENV"
+              echo "TW2_RES_ARG=-Ptw2ResDir=$PWD/work/res" >> "$GITHUB_ENV"
             fi
             echo "TW2_DATA_ARG=-Ptw2DataDir=$PWD/.data" >> "$GITHUB_ENV"
           else
@@ -94,7 +96,7 @@ jobs:
           fi
 
       - name: Build debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace $TW2_DATA_ARG $TW2_GEN_ARG
+        run: gradle assembleDebug --no-daemon --stacktrace $TW2_DATA_ARG $TW2_GEN_ARG $TW2_RES_ARG
 
       - name: Publish debug APK to rolling latest-debug release
         env:

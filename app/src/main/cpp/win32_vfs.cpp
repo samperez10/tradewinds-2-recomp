@@ -74,6 +74,47 @@ void Win32Runtime::configurePaths(const std::string& dataDir, const std::string&
     ensureDirExists(saveDir_);
 }
 
+void Win32Runtime::preloadAsset(const std::string& name, const uint8_t* data, size_t size) {
+    if (name.empty() || (!data && size > 0)) return;
+    std::string norm = normalizePath(name);
+    if (norm.empty()) return;
+    auto buf = std::make_shared<std::vector<uint8_t>>(data, data + size);
+    std::lock_guard<std::mutex> lk(vfsMu_);
+    assetCache_[toLower(norm)] = CachedAsset{norm, std::move(buf)};
+}
+
+std::shared_ptr<const std::vector<uint8_t>> Win32Runtime::findCachedAsset(const std::string& relPath) const {
+    const std::string key = toLower(relPath);
+    std::lock_guard<std::mutex> lk(vfsMu_);
+    auto it = assetCache_.find(key);
+    return (it == assetCache_.end()) ? nullptr : it->second.data;
+}
+
+#if defined(__ANDROID__) && !defined(TW2_HOST_BUILD)
+void Win32Runtime::setAssetManager(AAssetManager* mgr) {
+    {
+        std::lock_guard<std::mutex> lk(vfsMu_);
+        assetMgr_ = mgr;
+    }
+    if (!mgr) return;
+    AAssetDir* ad = AAssetManager_openDir(mgr, "tw2");
+    if (!ad) return;
+    while (const char* fn = AAssetDir_getNextFileName(ad)) {
+        std::string nm = fn;
+        AAsset* a = AAssetManager_open(mgr, ("tw2/" + nm).c_str(), AASSET_MODE_BUFFER);
+        if (a) {
+            const off_t sz = AAsset_getLength(a);
+            const void* buf = AAsset_getBuffer(a);
+            if (buf && sz >= 0) {
+                preloadAsset(nm, static_cast<const uint8_t*>(buf), static_cast<size_t>(sz));
+            }
+            AAsset_close(a);
+        }
+    }
+    AAssetDir_close(ad);
+}
+#endif
+
 std::string Win32Runtime::normalizePath(const std::string& winPath) const {
     std::string p = winPath;
     for (char& c : p) {
@@ -172,7 +213,7 @@ uint32_t Win32Runtime::openFile(const std::string& winPath, uint32_t desiredAcce
             struct stat st {};
             if (stat(target.c_str(), &st) != 0) {
                 if (creationDisposition == kOpenExisting) {
-                    // Copy from read-only layer first if opening existing file for RW
+                    // Copy from read-only layer (host dataDir or cached APK asset) on first RW open
                     std::string roPath = resolveExistingHostFile(dataDir, rel);
                     if (!roPath.empty()) {
                         FILE* src = std::fopen(roPath.c_str(), "rb");
@@ -185,6 +226,13 @@ uint32_t Win32Runtime::openFile(const std::string& winPath, uint32_t desiredAcce
                             }
                         }
                         if (src) std::fclose(src);
+                        if (dst) std::fclose(dst);
+                        mode = "r+b";
+                    } else if (auto cached = findCachedAsset(rel)) {
+                        FILE* dst = std::fopen(target.c_str(), "wb");
+                        if (dst && !cached->empty()) {
+                            std::fwrite(cached->data(), 1, cached->size(), dst);
+                        }
                         if (dst) std::fclose(dst);
                         mode = "r+b";
                     } else {
@@ -214,24 +262,12 @@ uint32_t Win32Runtime::openFile(const std::string& winPath, uint32_t desiredAcce
             }
             wf->path = found;
         } else {
-#if defined(__ANDROID__) && !defined(TW2_HOST_BUILD)
-            if (assetMgr_ != nullptr) {
-                const std::string assetName = "tw2/" + rel;
-                AAsset* a = AAssetManager_open(assetMgr_, assetName.c_str(), AASSET_MODE_BUFFER);
-                if (a != nullptr) {
-                    const off_t sz = AAsset_getLength(a);
-                    const void* buf = AAsset_getBuffer(a);
-                    if (buf && sz >= 0) {
-                        wf->isMem = true;
-                        wf->memBuf.assign(static_cast<const uint8_t*>(buf),
-                                          static_cast<const uint8_t*>(buf) + sz);
-                        wf->path = "asset:" + assetName;
-                    }
-                    AAsset_close(a);
-                }
-            }
-#endif
-            if (!wf->isMem) {
+            // Case-insensitive zero-copy lookup in preloaded APK asset cache
+            if (auto cached = findCachedAsset(rel)) {
+                wf->isMem = true;
+                wf->memBuf = std::move(cached);
+                wf->path = "asset:" + rel;
+            } else {
                 outLastError = 2;  // ERROR_FILE_NOT_FOUND
                 return kInvalidHandle;
             }
@@ -255,10 +291,10 @@ bool Win32Runtime::readFile(uint32_t h, uint8_t* dst, uint32_t toRead, uint32_t&
         wf = it->second.file;
     }
     if (wf->isMem) {
-        if (wf->memPos >= wf->memBuf.size()) return true;
-        const size_t avail = wf->memBuf.size() - wf->memPos;
+        if (!wf->memBuf || wf->memPos >= wf->memBuf->size()) return true;
+        const size_t avail = wf->memBuf->size() - wf->memPos;
         const size_t n = std::min<size_t>(avail, toRead);
-        std::memcpy(dst, wf->memBuf.data() + wf->memPos, n);
+        std::memcpy(dst, wf->memBuf->data() + wf->memPos, n);
         wf->memPos += n;
         outRead = static_cast<uint32_t>(n);
         return true;
@@ -297,9 +333,10 @@ uint32_t Win32Runtime::seekFile(uint32_t h, int32_t dist, uint32_t moveMethod, b
         wf = it->second.file;
     }
     if (wf->isMem) {
+        if (!wf->memBuf) return 0xFFFFFFFFu;
         int64_t base = 0;
         if (moveMethod == 1) base = static_cast<int64_t>(wf->memPos);
-        else if (moveMethod == 2) base = static_cast<int64_t>(wf->memBuf.size());
+        else if (moveMethod == 2) base = static_cast<int64_t>(wf->memBuf->size());
         int64_t target = base + dist;
         if (target < 0) return 0xFFFFFFFFu;
         wf->memPos = static_cast<size_t>(target);
@@ -391,28 +428,20 @@ uint32_t Win32Runtime::findFirstFile(const std::string& pattern, FindItem& first
     scanDir(saveDir);
     scanDir(dataDir);
 
-#if defined(__ANDROID__) && !defined(TW2_HOST_BUILD)
-    if (assetMgr_ != nullptr && sub.empty()) {
-        AAssetDir* ad = AAssetManager_openDir(assetMgr_, "tw2");
-        if (ad) {
-            while (const char* fn = AAssetDir_getNextFileName(ad)) {
-                std::string nm = fn;
-                if (!wildcardMatchCI(mask, nm)) continue;
-                const std::string key = toLower(nm);
-                if (seen.count(key)) continue;
-                FindItem item;
-                item.name = nm;
-                AAsset* a = AAssetManager_open(assetMgr_, ("tw2/" + nm).c_str(), AASSET_MODE_UNKNOWN);
-                if (a) {
-                    item.size = static_cast<uint64_t>(AAsset_getLength(a));
-                    AAsset_close(a);
-                }
-                seen[key] = std::move(item);
-            }
-            AAssetDir_close(ad);
+    if (sub.empty()) {
+        std::lock_guard<std::mutex> lk(vfsMu_);
+        for (const auto& kv : assetCache_) {
+            const std::string& nm = kv.second.origName;
+            if (nm.find('/') != std::string::npos) continue;
+            if (!wildcardMatchCI(mask, nm)) continue;
+            if (seen.count(kv.first)) continue;
+            FindItem item;
+            item.name = nm;
+            item.size = kv.second.data ? static_cast<uint64_t>(kv.second.data->size()) : 0u;
+            item.isDir = false;
+            seen[kv.first] = std::move(item);
         }
     }
-#endif
 
     if (seen.empty()) return kInvalidHandle;
 
