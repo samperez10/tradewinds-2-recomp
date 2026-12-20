@@ -47,16 +47,22 @@ jobs:
             ccache-ndk26.1-
 
       # Optional: bake the game packs into the APK, run M0 census + M1 lifter +
-      # host OEP smoke test, and link the recompiled engine into libtw2.so.
-      # Set the TW2_DATA_URL secret to a zip holding TW2_00.data, TW2_01.data,
-      # default_settings.dat, and Tradewinds2.exe.
+      # host E2E frame test, and link the recompiled engine into libtw2.so.
+      # Uses TW2_DATA_URL secret when set, otherwise falls back to the private
+      # repo release asset `private-data/tw2-data.zip` via built-in GITHUB_TOKEN.
       - name: Stage game data, M0 census, and M1 lift + smoke
         env:
           TW2_DATA_URL: ${{ secrets.TW2_DATA_URL }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          rm -f /tmp/tw2.zip
           if [ -n "$TW2_DATA_URL" ]; then
-            mkdir -p .data work/generated work/obj
             curl -fsSL --retry 3 -o /tmp/tw2.zip "$TW2_DATA_URL"
+          elif gh release download private-data -p tw2-data.zip -O /tmp/tw2.zip 2>/dev/null; then
+            echo "Downloaded private-data/tw2-data.zip via GITHUB_TOKEN"
+          fi
+          if [ -f /tmp/tw2.zip ]; then
+            mkdir -p .data work/generated work/obj
             unzip -j -o /tmp/tw2.zip -d .data >/dev/null
             ls -l .data
             if [ -f .data/Tradewinds2.exe ]; then
@@ -84,7 +90,7 @@ jobs:
             fi
             echo "TW2_DATA_ARG=-Ptw2DataDir=$PWD/.data" >> "$GITHUB_ENV"
           else
-            echo "TW2_DATA_URL not set: APK reads packs from external files"
+            echo "No game data archive found: APK builds diagnostic shell"
           fi
 
       - name: Build debug APK
