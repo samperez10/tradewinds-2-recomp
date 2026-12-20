@@ -17,6 +17,11 @@ compiler="${CXX:-clang++}"
     -lm -o "$workdir/cpu_test"
 "$workdir/cpu_test"
 
+# x87 FPU lifter regression check (runs when capstone is installed)
+if python3 -c "import capstone" 2>/dev/null; then
+    python3 "$root/tools/test_lifter_x87.py"
+fi
+
 # Pack parser & image decoder suite
 "$compiler" -std=c++17 -O1 \
     -I"$root/app/src/main/cpp" \

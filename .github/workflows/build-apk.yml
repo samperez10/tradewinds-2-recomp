@@ -68,6 +68,7 @@ jobs:
             if [ -f .data/Tradewinds2.exe ]; then
               sudo apt-get update -qq && sudo apt-get install -y -qq ccache clang >/dev/null
               python3 -m pip install --quiet pefile capstone
+              python3 tools/test_lifter_x87.py
               python3 tools/m0_census.py .data/Tradewinds2.exe
               python3 tools/lift.py .data/Tradewinds2.exe -o work/generated
               python3 tools/extract_icon.py .data/Tradewinds2.exe -o work/res

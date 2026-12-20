@@ -51,6 +51,12 @@ void writePpm(const std::string& path, const uint32_t* rgba, int w, int h) {
     std::fclose(f);
 }
 
+struct ScriptedClick {
+    uint64_t frame = 0;
+    int x = 0;
+    int y = 0;
+};
+
 }  // namespace
 
 extern "C" {
@@ -94,6 +100,9 @@ int main(int argc, char** argv) {
     uint64_t targetFrames = 6;
     bool memAssets = false;
     bool clickMenu = false;
+    std::vector<ScriptedClick> clicks;
+    std::vector<uint64_t> dumpFrames;
+    uint64_t sailPortFrame = 0;
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--dump-dir") == 0 && i + 1 < argc) {
             dumpDir = argv[++i];
@@ -104,6 +113,16 @@ int main(int argc, char** argv) {
             memAssets = true;
         } else if (std::strcmp(argv[i], "--click-menu") == 0) {
             clickMenu = true;
+        } else if (std::strcmp(argv[i], "--click") == 0 && i + 1 < argc) {
+            int cx = 0, cy = 0;
+            unsigned long long cf = 0;
+            if (std::sscanf(argv[++i], "%d,%d@%llu", &cx, &cy, &cf) == 3) {
+                clicks.push_back({static_cast<uint64_t>(cf), cx, cy});
+            }
+        } else if (std::strcmp(argv[i], "--dump-frame") == 0 && i + 1 < argc) {
+            dumpFrames.push_back(static_cast<uint64_t>(std::atoll(argv[++i])));
+        } else if (std::strcmp(argv[i], "--sail-port") == 0 && i + 1 < argc) {
+            sailPortFrame = static_cast<uint64_t>(std::atoll(argv[++i]));
         }
     }
 
@@ -158,14 +177,63 @@ int main(int argc, char** argv) {
         }
         if (nonBlack > maxNonBlack.load()) maxNonBlack.store(nonBlack);
 
-        if (clickMenu && (seq == 120 || seq == 180 || seq == 220)) {
+        auto sendClick = [&](int cx, int cy) {
             uint32_t hwnd = win32Runtime().findWindow("GameFactoryApp", "");
             if (hwnd == 0) hwnd = 0x00010001u;
-            uint32_t lParam = (300u << 16) | 400u;
-            win32Runtime().setCursorPos(400, 300);
-            win32Runtime().postMessage({hwnd, 0x0200u, 0u, lParam, Win32Runtime::tickCountMs(), 400, 300});
-            win32Runtime().postMessage({hwnd, 0x0201u, 1u, lParam, Win32Runtime::tickCountMs(), 400, 300});
-            win32Runtime().postMessage({hwnd, 0x0202u, 0u, lParam, Win32Runtime::tickCountMs(), 400, 300});
+            uint32_t lParam = (static_cast<uint32_t>(cy) << 16) | (static_cast<uint32_t>(cx) & 0xFFFFu);
+            win32Runtime().setCursorPos(cx, cy);
+            win32Runtime().postMessage({hwnd, 0x0200u, 0u, lParam, Win32Runtime::tickCountMs(), cx, cy});
+            win32Runtime().postMessage({hwnd, 0x0201u, 1u, lParam, Win32Runtime::tickCountMs(), cx, cy});
+            win32Runtime().postMessage({hwnd, 0x0202u, 0u, lParam, Win32Runtime::tickCountMs(), cx, cy});
+        };
+        if (clickMenu && (seq == 120 || seq == 180 || seq == 220)) {
+            sendClick(400, 300);
+        }
+        for (const auto& sc : clicks) {
+            if (sc.frame == seq) {
+                std::printf("[E2E-CLICK] frame #%llu -> (%d, %d)\n",
+                            static_cast<unsigned long long>(seq), sc.x, sc.y);
+                sendClick(sc.x, sc.y);
+            }
+        }
+        // Log world-map ship position & sailing state when world map is active
+        uint32_t wmVa = mem_rd32(guestArena().base(), 0x0048633cu);
+        if (wmVa != 0 && sailPortFrame != 0 && seq == sailPortFrame) {
+            // Walk linked list at [wmVa + 0x9e0]: +0=count, +4=head(node); node: +0=data, +4=next
+            uint32_t curPort = mem_rd32(guestArena().base(), wmVa + 0x9c4u);
+            uint32_t node = mem_rd32(guestArena().base(), wmVa + 0x9e4u);
+            int guard = 0;
+            while (node != 0 && guard++ < 64) {
+                uint32_t port = mem_rd32(guestArena().base(), node + 0x00u);
+                uint32_t next = mem_rd32(guestArena().base(), node + 0x04u);
+                if (port != 0) {
+                    uint8_t vis = mem_rd8(guestArena().base(), port + 0x3cu);
+                    uint8_t sailable = mem_rd8(guestArena().base(), port + 0x3du);
+                    uint32_t portId = mem_rd32(guestArena().base(), port + 0x00u);
+                    int32_t px = static_cast<int32_t>(mem_rd32(guestArena().base(), port + 0x34u));
+                    int32_t py = static_cast<int32_t>(mem_rd32(guestArena().base(), port + 0x38u));
+                    if (vis && sailable && portId != curPort && px > 20 && px < 780 && py > 20 && py < 480) {
+                        std::printf("[E2E-SAIL-CLICK] frame #%llu clicking unlocked portId=0x%x at (%d, %d)\n",
+                                    static_cast<unsigned long long>(seq), portId, px, py);
+                        sendClick(px, py);
+                        break;
+                    }
+                }
+                node = next;
+            }
+        }
+        if (wmVa != 0 && (!clicks.empty() || sailPortFrame != 0) && (seq % 10 == 0)) {
+            uint32_t wmState = mem_rd32(guestArena().base(), wmVa + 0x08u);
+            uint32_t shipVa = wmVa + 0x80u;
+            uint32_t shipState = mem_rd32(guestArena().base(), shipVa + 0x00u);
+            float sx = mem_rd_f32(guestArena().base(), shipVa + 0x04u);
+            float sy = mem_rd_f32(guestArena().base(), shipVa + 0x08u);
+            float totalLen = mem_rd_f32(guestArena().base(), shipVa + 0x8f4u);
+            float distDone = mem_rd_f32(guestArena().base(), shipVa + 0x84u);
+            if (wmState != 0 || shipState != 0) {
+                std::printf("[E2E-SAIL] #%llu wmState=%u shipState=%u pos=(%.1f,%.1f) dist=%.1f/%.1f\n",
+                            static_cast<unsigned long long>(seq), wmState, shipState, sx, sy, distDone, totalLen);
+            }
         }
         if (clickMenu && seq >= 150 && (seq % 10 == 0)) {
             float pcm[1024 * 2];
@@ -192,9 +260,13 @@ int main(int argc, char** argv) {
                         bassDecodedSamples(), bassDecodedStreams(),
                         peakRmsL, peakRmsR);
         }
-        if (!dumpDir.empty() && (seq == 1 || seq == 3 || seq == targetFrames)) {
+        bool wantDump = (seq == 1 || seq == 3 || seq == targetFrames);
+        for (uint64_t df : dumpFrames) {
+            if (df == seq) wantDump = true;
+        }
+        if (!dumpDir.empty() && wantDump) {
             char fn[256];
-            std::snprintf(fn, sizeof(fn), "%s/frame_%03llu.ppm", dumpDir.c_str(),
+            std::snprintf(fn, sizeof(fn), "%s/frame_%04llu.ppm", dumpDir.c_str(),
                           static_cast<unsigned long long>(seq));
             writePpm(fn, rgba, w, h);
         }

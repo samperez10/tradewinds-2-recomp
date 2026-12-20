@@ -816,7 +816,12 @@ class Lifter:
                 return f"mem_wr64(ctx->mem, {ea}, (uint64_t)fpu_to_i64(ctx, *fpu_st(ctx, 0)));{pop_s}"
             raise ValueError(f"unsupported {m} size {ops[0].size}")
         if m == "fxch":
-            idx = ST_REG_MAP[ops[0].reg] if ops else 1
+            if len(ops) >= 2:
+                idx = ST_REG_MAP[ops[1].reg]
+            elif len(ops) == 1:
+                idx = ST_REG_MAP[ops[0].reg]
+            else:
+                idx = 1
             return f"{{ double _t = *fpu_st(ctx, 0); *fpu_st(ctx, 0) = *fpu_st(ctx, {idx}); *fpu_st(ctx, {idx}) = _t; }}"
         if m == "fchs":
             return "*fpu_st(ctx, 0) = -(*fpu_st(ctx, 0));"
@@ -861,9 +866,14 @@ class Lifter:
                     if base == "fdivr":
                         return f"*fpu_st(ctx, 0) = ({rhs}) / *fpu_st(ctx, 0);{pop_s}"
                 else:
-                    # 1-op register form (e.g. faddp st(1) -> dst=st(i), src=st(0))
-                    di = ST_REG_MAP[ops[0].reg]
-                    si = 0
+                    # 1-op register form:
+                    # - 0xD8 (non-popping: fadd/fmul/fsub/fsubr/fdiv/fdivr st(i)) -> dst=st(0), src=st(i)
+                    # - 0xDE/0xDC (popping: faddp/fmulp/fsubp/fsubrp/fdivp/fdivrp st(i)) -> dst=st(i), src=st(0)
+                    reg_idx = ST_REG_MAP[ops[0].reg]
+                    if insn.bytes[0] == 0xD8:
+                        di, si = 0, reg_idx
+                    else:
+                        di, si = reg_idx, 0
             else:
                 di = ST_REG_MAP[ops[0].reg]
                 si = ST_REG_MAP[ops[1].reg]

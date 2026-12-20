@@ -500,11 +500,38 @@ void imp_gd204_Blt_CGapiSurface_QAEJPAUtagRECT_PAV1_0KPAU_GDBLTFX_Z(CpuContext* 
     const int dh = dr.bottom - dr.top;
     if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) { w32_ret(ctx, 5, kGdOk); return; }
 
+    // Verified GapiDraw 2.04 CGapiSurface::Blt flags & _GDBLTFX layout (gd204.dll @0x10010950):
+    //   0x001 = GDBLT_KEYSRC
+    //   0x002 = GDBLT_COLORFILL      (_GDBLTFX + 0x00 = dwFillColor, 0x00BBGGRR)
+    //   0x004 = GDBLT_OPACITY        (_GDBLTFX + 0x04 = dwOpacity, 0..255)
+    //   0x100 = GDBLT_ROTATIONANGLE  (_GDBLTFX + 0x08 = nRotationAngle, hundredths of degree)
+    //   0x400 = GDBLT_ROTATIONCENTER (_GDBLTFX + 0x10 = ptRotationCenter.x, +0x14 = .y)
+    const bool isColorFill = (flags & 0x002u) != 0 && fxVa != 0;
+    const uint32_t opacity = ((flags & 0x004u) && fxVa)
+                                 ? std::min(255u, mem_rd32(ctx->mem, fxVa + 0x04u))
+                                 : 255u;
+    if (opacity == 0u) { w32_ret(ctx, 5, kGdOk); return; }
+
     Rect cl = dst->effectiveClip();
-    const bool useKey = (flags & 0x100u) != 0 && src->hasColorKey;
+    if (isColorFill) {
+        const uint32_t fillPx = 0xFF000000u | (mem_rd32(ctx->mem, fxVa + 0x00u) & 0x00FFFFFFu);
+        int y0 = std::max(dr.top, cl.top);
+        int y1 = std::min(dr.bottom, cl.bottom);
+        int x0 = std::max(dr.left, cl.left);
+        int x1 = std::min(dr.right, cl.right);
+        for (int y = y0; y < y1; ++y) {
+            uint32_t* drow = dst->rgba.data() + static_cast<size_t>(y) * dst->w;
+            for (int x = x0; x < x1; ++x) {
+                drow[x] = (opacity >= 255u) ? fillPx : blendPixel(drow[x], fillPx, opacity);
+            }
+        }
+        w32_ret(ctx, 5, kGdOk);
+        return;
+    }
+
+    const bool useKey = (flags & 0x001u) != 0 && src->hasColorKey;
     const uint32_t key = src->colorKey;
-    const uint32_t opacity = ((flags & 0x200u) && fxVa) ? std::min(255u, mem_rd32(ctx->mem, fxVa)) : 255u;
-    const bool rotate = (flags & 0x400u) != 0 && fxVa != 0;
+    const bool rotate = (flags & 0x100u) != 0 && fxVa != 0;
 
     if (!rotate) {
         int y0 = std::max(dr.top, cl.top);
@@ -525,26 +552,54 @@ void imp_gd204_Blt_CGapiSurface_QAEJPAUtagRECT_PAV1_0KPAU_GDBLTFX_Z(CpuContext* 
             }
         }
     } else {
-        // GapiDraw nRotationAngle at _GDBLTFX+8 is in hundredths of a degree (0..36000)
-        const int32_t angle100 = static_cast<int32_t>(mem_rd32(ctx->mem, fxVa + 8u));
+        // GapiDraw nRotationAngle at _GDBLTFX+0x08 (hundredths of degree);
+        // ptRotationCenter at +0x10/+0x14 (relative to dr top-left) when GDBLT_ROTATIONCENTER (0x400) is set.
+        const int32_t angle100 = static_cast<int32_t>(mem_rd32(ctx->mem, fxVa + 0x08u));
         const double rad = static_cast<double>(angle100) * (3.14159265358979323846 / 18000.0);
         const double ca = std::cos(rad);
         const double sa = std::sin(rad);
-        const double dcx = 0.5 * (dr.left + dr.right);
-        const double dcy = 0.5 * (dr.top + dr.bottom);
-        const double scx = 0.5 * (sr.left + sr.right);
-        const double scy = 0.5 * (sr.top + sr.bottom);
-        int y0 = std::max(dr.top, cl.top);
-        int y1 = std::min(dr.bottom, cl.bottom);
-        int x0 = std::max(dr.left, cl.left);
-        int x1 = std::min(dr.right, cl.right);
+        const double rcx = (flags & 0x400u)
+                               ? static_cast<double>(static_cast<int32_t>(mem_rd32(ctx->mem, fxVa + 0x10u)))
+                               : (0.5 * dw);
+        const double rcy = (flags & 0x400u)
+                               ? static_cast<double>(static_cast<int32_t>(mem_rd32(ctx->mem, fxVa + 0x14u)))
+                               : (0.5 * dh);
+        const double pivotDstX = static_cast<double>(dr.left) + rcx;
+        const double pivotDstY = static_cast<double>(dr.top) + rcy;
+        const double scaleX = static_cast<double>(sw) / static_cast<double>(dw);
+        const double scaleY = static_cast<double>(sh) / static_cast<double>(dh);
+
+        // Compute axis-aligned bounding box of the 4 rotated destination corners.
+        const double corners[4][2] = {
+            {-rcx,      -rcy},
+            {dw - rcx,  -rcy},
+            {-rcx,      dh - rcy},
+            {dw - rcx,  dh - rcy},
+        };
+        double minX = pivotDstX, maxX = pivotDstX, minY = pivotDstY, maxY = pivotDstY;
+        for (int i = 0; i < 4; ++i) {
+            const double rx = pivotDstX + corners[i][0] * ca - corners[i][1] * sa;
+            const double ry = pivotDstY + corners[i][0] * sa + corners[i][1] * ca;
+            if (i == 0 || rx < minX) minX = rx;
+            if (i == 0 || rx > maxX) maxX = rx;
+            if (i == 0 || ry < minY) minY = ry;
+            if (i == 0 || ry > maxY) maxY = ry;
+        }
+        int x0 = std::max(static_cast<int>(std::floor(minX)), cl.left);
+        int y0 = std::max(static_cast<int>(std::floor(minY)), cl.top);
+        int x1 = std::min(static_cast<int>(std::ceil(maxX)), cl.right);
+        int y1 = std::min(static_cast<int>(std::ceil(maxY)), cl.bottom);
         for (int y = y0; y < y1; ++y) {
-            const double dy = (y + 0.5) - dcy;
+            const double dy = (y + 0.5) - pivotDstY;
             uint32_t* drow = dst->rgba.data() + static_cast<size_t>(y) * dst->w;
             for (int x = x0; x < x1; ++x) {
-                const double dx = (x + 0.5) - dcx;
-                const int sx = static_cast<int>(std::floor(dx * ca + dy * sa + scx));
-                const int sy = static_cast<int>(std::floor(-dx * sa + dy * ca + scy));
+                const double dx = (x + 0.5) - pivotDstX;
+                const double ux = dx * ca + dy * sa + rcx;
+                const double uy = -dx * sa + dy * ca + rcy;
+                if (ux < 0.0 || ux >= static_cast<double>(dw) ||
+                    uy < 0.0 || uy >= static_cast<double>(dh)) continue;
+                const int sx = sr.left + static_cast<int>(std::floor(ux * scaleX));
+                const int sy = sr.top + static_cast<int>(std::floor(uy * scaleY));
                 if (sx < sr.left || sx >= sr.right || sy < sr.top || sy >= sr.bottom) continue;
                 if (sx < 0 || sx >= src->w || sy < 0 || sy >= src->h) continue;
                 uint32_t px = src->rgba[static_cast<size_t>(sy) * src->w + sx];
