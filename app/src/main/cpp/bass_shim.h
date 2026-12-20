@@ -12,6 +12,9 @@ void bassSetPaused(bool paused);
 uint32_t bassDecodedSamples();
 uint32_t bassDecodedStreams();
 
+// Mix stereo float frames (L, R interleaved) for automated E2E audio verification.
+void bassMixTestFrames(float* outStereo, uint32_t frameCount);
+
 }  // namespace tw2
 
 #endif  // TW2_BASS_SHIM_H

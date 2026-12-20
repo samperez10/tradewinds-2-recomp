@@ -342,6 +342,9 @@ GLuint compileShader(GLenum type, const char* src) {
     GLint ok = GL_FALSE;
     glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
     if (ok != GL_TRUE) {
+        char log[512] = {0};
+        glGetShaderInfoLog(sh, sizeof(log) - 1, nullptr, log);
+        LOGE("compileShader failed: %s", log);
         glDeleteShader(sh);
         return 0;
     }
@@ -356,8 +359,17 @@ GLuint linkProgram(const char* vsSrc, const char* fsSrc) {
     glAttachShader(p, vs);
     glAttachShader(p, fs);
     glLinkProgram(p);
+    GLint linked = GL_FALSE;
+    glGetProgramiv(p, GL_LINK_STATUS, &linked);
     glDeleteShader(vs);
     glDeleteShader(fs);
+    if (linked != GL_TRUE) {
+        char log[512] = {0};
+        glGetProgramInfoLog(p, sizeof(log) - 1, nullptr, log);
+        LOGE("linkProgram failed: %s", log);
+        glDeleteProgram(p);
+        return 0;
+    }
     return p;
 }
 
@@ -452,6 +464,7 @@ bool initGl(RecompApp& app) {
         LOGE("eglMakeCurrent failed");
         return false;
     }
+    eglSwapInterval(app.display, 1);
 
     eglQuerySurface(app.display, app.surface, EGL_WIDTH, &app.winW);
     eglQuerySurface(app.display, app.surface, EGL_HEIGHT, &app.winH);
@@ -538,6 +551,10 @@ void renderFrame(RecompApp& app) {
     if (app.winW <= 0 || app.winH <= 0) return;
 
     if (tw2::gapiCopyFrontBuffer(app.snap, app.uploadedSeq) && !app.snap.rgba.empty()) {
+        if (app.uploadedSeq == 0) {
+            LOGI("First game frame uploaded: seq=%llu (%dx%d)",
+                 static_cast<unsigned long long>(app.snap.seq), app.snap.width, app.snap.height);
+        }
         glBindTexture(GL_TEXTURE_2D, app.frameTex);
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, app.snap.width, app.snap.height,
                         GL_RGBA, GL_UNSIGNED_BYTE, app.snap.rgba.data());
@@ -662,6 +679,7 @@ void handleCmd(android_app* state, int32_t cmd) {
         case APP_CMD_TERM_WINDOW:
             destroyGl(*app);
             break;
+        case APP_CMD_RESUME:
         case APP_CMD_GAINED_FOCUS:
             ANativeActivity_setWindowFlags(
                 state->activity, AWINDOW_FLAG_FULLSCREEN | AWINDOW_FLAG_KEEP_SCREEN_ON, 0);
@@ -799,14 +817,18 @@ void android_main(android_app* state) {
     while (true) {
         int events = 0;
         android_poll_source* source = nullptr;
-        const int timeoutMs = (app.display != EGL_NO_DISPLAY) ? 16 : -1;
-        while (ALooper_pollOnce(timeoutMs, nullptr, &events, reinterpret_cast<void**>(&source)) >= 0) {
+        // Block only while no EGL surface is active; once initGl() creates the display,
+        // re-evaluate timeout live so queued events drain with timeout=0 and renderFrame() runs!
+        while (ALooper_pollOnce((app.display != EGL_NO_DISPLAY) ? 0 : -1,
+                                nullptr, &events,
+                                reinterpret_cast<void**>(&source)) >= 0) {
             if (source != nullptr) source->process(state, source);
             if (state->destroyRequested != 0) break;
-            if (timeoutMs >= 0) break;
         }
         if (state->destroyRequested != 0) break;
-        renderFrame(app);
+        if (app.display != EGL_NO_DISPLAY) {
+            renderFrame(app);
+        }
     }
 
     tw2::Win32Msg q{};

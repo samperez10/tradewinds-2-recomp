@@ -23,11 +23,13 @@
 #pragma GCC diagnostic pop
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <sys/stat.h>
+#include <vector>
 
 using namespace tw2;
 
@@ -91,6 +93,7 @@ int main(int argc, char** argv) {
     std::string dumpDir;
     uint64_t targetFrames = 6;
     bool memAssets = false;
+    bool clickMenu = false;
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--dump-dir") == 0 && i + 1 < argc) {
             dumpDir = argv[++i];
@@ -99,6 +102,8 @@ int main(int argc, char** argv) {
             targetFrames = static_cast<uint64_t>(std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--mem-assets") == 0) {
             memAssets = true;
+        } else if (std::strcmp(argv[i], "--click-menu") == 0) {
+            clickMenu = true;
         }
     }
 
@@ -136,6 +141,8 @@ int main(int argc, char** argv) {
 
     std::atomic<bool> quitSent{false};
     std::atomic<uint64_t> maxNonBlack{0};
+    double peakRmsL = 0.0;
+    double peakRmsR = 0.0;
 
     gapiSetFlipCallback([&](const uint32_t* rgba, int w, int h, uint64_t seq) {
         uint64_t nonBlack = 0;
@@ -150,15 +157,40 @@ int main(int argc, char** argv) {
             sumR += r; sumG += g; sumB += b;
         }
         if (nonBlack > maxNonBlack.load()) maxNonBlack.store(nonBlack);
-        if (seq <= 10 || seq == targetFrames) {
-            std::printf("[E2E-FRAME] #%llu (%dx%d): nonBlack=%llu/%d (%.1f%%) avgRGB=(%llu,%llu,%llu) audio(samples=%u,streams=%u)\n",
+
+        if (clickMenu && (seq == 120 || seq == 180 || seq == 220)) {
+            uint32_t hwnd = win32Runtime().findWindow("GameFactoryApp", "");
+            if (hwnd == 0) hwnd = 0x00010001u;
+            uint32_t lParam = (300u << 16) | 400u;
+            win32Runtime().setCursorPos(400, 300);
+            win32Runtime().postMessage({hwnd, 0x0200u, 0u, lParam, Win32Runtime::tickCountMs(), 400, 300});
+            win32Runtime().postMessage({hwnd, 0x0201u, 1u, lParam, Win32Runtime::tickCountMs(), 400, 300});
+            win32Runtime().postMessage({hwnd, 0x0202u, 0u, lParam, Win32Runtime::tickCountMs(), 400, 300});
+        }
+        if (clickMenu && seq >= 150 && (seq % 10 == 0)) {
+            float pcm[1024 * 2];
+            bassMixTestFrames(pcm, 1024);
+            double accL = 0.0, accR = 0.0;
+            for (int i = 0; i < 1024; ++i) {
+                accL += static_cast<double>(pcm[i * 2 + 0]) * pcm[i * 2 + 0];
+                accR += static_cast<double>(pcm[i * 2 + 1]) * pcm[i * 2 + 1];
+            }
+            double rmsL = std::sqrt(accL / 1024.0);
+            double rmsR = std::sqrt(accR / 1024.0);
+            if (rmsL > peakRmsL) peakRmsL = rmsL;
+            if (rmsR > peakRmsR) peakRmsR = rmsR;
+        }
+
+        if (seq <= 10 || seq == targetFrames || (clickMenu && (seq % 50 == 0))) {
+            std::printf("[E2E-FRAME] #%llu (%dx%d): nonBlack=%llu/%d (%.1f%%) avgRGB=(%llu,%llu,%llu) audio(samples=%u,streams=%u,rmsL=%.4f,rmsR=%.4f)\n",
                         static_cast<unsigned long long>(seq), w, h,
                         static_cast<unsigned long long>(nonBlack), total,
                         100.0 * static_cast<double>(nonBlack) / total,
                         static_cast<unsigned long long>(sumR / total),
                         static_cast<unsigned long long>(sumG / total),
                         static_cast<unsigned long long>(sumB / total),
-                        bassDecodedSamples(), bassDecodedStreams());
+                        bassDecodedSamples(), bassDecodedStreams(),
+                        peakRmsL, peakRmsR);
         }
         if (!dumpDir.empty() && (seq == 1 || seq == 3 || seq == targetFrames)) {
             char fn[256];

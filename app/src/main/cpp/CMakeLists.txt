@@ -26,7 +26,7 @@ if(DEFINED TW2_GENERATED_DIR AND EXISTS "${TW2_GENERATED_DIR}")
     if(TW2_GEN_C)
         add_library(tw2_recomp STATIC ${TW2_GEN_C})
         target_include_directories(tw2_recomp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} "${TW2_GENERATED_DIR}")
-        target_compile_options(tw2_recomp PRIVATE -Wno-unused-label -Wno-unused-variable -Wno-unused-parameter)
+        target_compile_options(tw2_recomp PRIVATE -O1 -Wno-unused-label -Wno-unused-variable -Wno-unused-parameter)
         list(APPEND TW2_SOURCES
                 guest_arena.cpp
                 win32_vfs.cpp
@@ -42,6 +42,7 @@ endif()
 add_library(tw2 SHARED ${TW2_SOURCES})
 
 target_include_directories(tw2 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(tw2 PRIVATE -O2)
 
 target_link_libraries(tw2 PRIVATE
         native_app_glue

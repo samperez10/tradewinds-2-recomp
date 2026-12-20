@@ -16,6 +16,15 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(__ANDROID__) && !defined(TW2_HOST_BUILD)
+#include <android/log.h>
+#define BASS_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "tw2-bass", __VA_ARGS__)
+#define BASS_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "tw2-bass", __VA_ARGS__)
+#else
+#define BASS_LOGI(...) ((void)0)
+#define BASS_LOGE(...) std::fprintf(stderr, "[tw2-bass] " __VA_ARGS__), std::fprintf(stderr, "\n")
+#endif
+
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -57,16 +66,20 @@ struct ActiveVoice {
     bool playing = false;
     bool loop = false;
     float volume = 1.0f;
+    float pan = 0.0f;  // -1.0 (left) .. +1.0 (right)
 
     // Sample playback
     std::shared_ptr<DecodedSample> sample;
     double samplePos = 0.0;  // frame index
 
-    // Stream playback (owns OGG buffer + stb_vorbis decoder)
+    // Stream playback (owns OGG buffer + stb_vorbis decoder + resampler chunk buffer)
     std::vector<uint8_t> oggData;
     stb_vorbis* vorbis = nullptr;
     int streamRate = 44100;
     int streamChans = 2;
+    std::vector<float> streamStereo;  // interleaved stereo chunk
+    size_t streamFrames = 0;          // valid stereo frames in streamStereo
+    double streamPos = 0.0;           // fractional read position within streamStereo
 
     ~ActiveVoice() {
         if (vorbis) {
@@ -76,11 +89,63 @@ struct ActiveVoice {
     }
 };
 
+bool refillStreamChunk(ActiveVoice& v) {
+    if (!v.vorbis) return false;
+    constexpr int kChunkFrames = 1024;
+    const int ch = (v.streamChans == 1) ? 1 : 2;
+    size_t writeStart = 0;
+    float carryL = 0.0f, carryR = 0.0f;
+    if (v.streamFrames > 0) {
+        const size_t last = v.streamFrames - 1;
+        carryL = v.streamStereo[last * 2 + 0];
+        carryR = v.streamStereo[last * 2 + 1];
+        v.streamPos -= static_cast<double>(last);
+        if (v.streamPos < 0.0) v.streamPos = 0.0;
+        writeStart = 1;
+    } else {
+        v.streamPos = 0.0;
+    }
+
+    float raw[kChunkFrames * 2];
+    int got = stb_vorbis_get_samples_float_interleaved(v.vorbis, ch, raw, kChunkFrames * ch);
+    if (got <= 0 && v.loop) {
+        stb_vorbis_seek_start(v.vorbis);
+        got = stb_vorbis_get_samples_float_interleaved(v.vorbis, ch, raw, kChunkFrames * ch);
+    }
+    if (got <= 0) {
+        v.streamFrames = 0;
+        return false;
+    }
+
+    const size_t total = writeStart + static_cast<size_t>(got);
+    if (v.streamStereo.size() < total * 2u) {
+        v.streamStereo.resize(total * 2u);
+    }
+    if (writeStart == 1) {
+        v.streamStereo[0] = carryL;
+        v.streamStereo[1] = carryR;
+    }
+    if (ch == 1) {
+        for (int i = 0; i < got; ++i) {
+            const float s = raw[i];
+            v.streamStereo[(writeStart + i) * 2 + 0] = s;
+            v.streamStereo[(writeStart + i) * 2 + 1] = s;
+        }
+    } else {
+        for (int i = 0; i < got; ++i) {
+            v.streamStereo[(writeStart + i) * 2 + 0] = raw[i * 2 + 0];
+            v.streamStereo[(writeStart + i) * 2 + 1] = raw[i * 2 + 1];
+        }
+    }
+    v.streamFrames = total;
+    return true;
+}
+
 struct BassEngine {
     std::mutex mu;
     bool initialized = false;
     std::atomic<bool> paused{false};
-    uint32_t outRate = 44100u;
+    uint32_t outRate = 48000u;
     uint32_t lastErr = 0u;
     uint32_t nextHandle = 0x5000u;
 
@@ -89,8 +154,6 @@ struct BassEngine {
 
     std::atomic<uint32_t> statSamples{0};
     std::atomic<uint32_t> statStreams{0};
-
-    std::vector<float> mixTmp = std::vector<float>(4096, 0.0f);
 
 #ifndef TW2_HOST_BUILD
     std::mutex deviceMu;
@@ -105,56 +168,59 @@ struct BassEngine {
         if (paused.load(std::memory_order_relaxed)) return;
 
         std::lock_guard<std::mutex> lk(mu);
-        const size_t need = static_cast<size_t>(frameCount) * 2u;
-        if (mixTmp.size() < need) mixTmp.resize(need);
-        auto& tmp = mixTmp;
+        const double invOutRate = 1.0 / static_cast<double>(std::max<uint32_t>(8000u, outRate));
 
         for (auto& kv : voices) {
             auto& v = kv.second;
             if (!v || !v->playing) continue;
-            const float gain = v->volume;
+            const float gainL = v->volume * (v->pan > 0.0f ? (1.0f - v->pan) : 1.0f);
+            const float gainR = v->volume * (v->pan < 0.0f ? (1.0f + v->pan) : 1.0f);
 
             if (!v->isStream && v->sample && !v->sample->pcmStereo.empty()) {
                 const auto& pcm = v->sample->pcmStereo;
                 const size_t totalFrames = pcm.size() / 2u;
-                const double step = static_cast<double>(v->sample->sampleRate) / static_cast<double>(outRate);
+                const double step = static_cast<double>(v->sample->sampleRate) * invOutRate;
                 for (uint32_t i = 0; i < frameCount; ++i) {
-                    size_t idx = static_cast<size_t>(v->samplePos);
-                    if (idx >= totalFrames) {
+                    size_t idx0 = static_cast<size_t>(v->samplePos);
+                    if (idx0 >= totalFrames) {
                         if (v->loop && totalFrames > 0) {
-                            v->samplePos = 0.0;
-                            idx = 0;
+                            v->samplePos = std::fmod(v->samplePos, static_cast<double>(totalFrames));
+                            idx0 = static_cast<size_t>(v->samplePos);
                         } else {
                             v->playing = false;
                             break;
                         }
                     }
-                    out[i * 2 + 0] += (pcm[idx * 2 + 0] / 32768.0f) * gain;
-                    out[i * 2 + 1] += (pcm[idx * 2 + 1] / 32768.0f) * gain;
+                    const size_t idx1 = std::min(idx0 + 1u, totalFrames - 1u);
+                    const float frac = static_cast<float>(v->samplePos - static_cast<double>(idx0));
+                    const float l0 = pcm[idx0 * 2 + 0] * (1.0f / 32768.0f);
+                    const float r0 = pcm[idx0 * 2 + 1] * (1.0f / 32768.0f);
+                    const float l1 = pcm[idx1 * 2 + 0] * (1.0f / 32768.0f);
+                    const float r1 = pcm[idx1 * 2 + 1] * (1.0f / 32768.0f);
+                    out[i * 2 + 0] += (l0 + (l1 - l0) * frac) * gainL;
+                    out[i * 2 + 1] += (r0 + (r1 - r0) * frac) * gainR;
                     v->samplePos += step;
                 }
             } else if (v->isStream && v->vorbis) {
-                uint32_t filled = 0;
-                while (filled < frameCount) {
-                    int got = stb_vorbis_get_samples_float_interleaved(
-                        v->vorbis, 2, tmp.data() + filled * 2u,
-                        static_cast<int>((frameCount - filled) * 2u));
-                    if (got <= 0) {
-                        if (v->loop) {
-                            stb_vorbis_seek_start(v->vorbis);
-                            got = stb_vorbis_get_samples_float_interleaved(
-                                v->vorbis, 2, tmp.data() + filled * 2u,
-                                static_cast<int>((frameCount - filled) * 2u));
-                        }
-                        if (got <= 0) {
+                const double step = static_cast<double>(v->streamRate) * invOutRate;
+                for (uint32_t i = 0; i < frameCount; ++i) {
+                    while (static_cast<size_t>(v->streamPos) + 1u >= v->streamFrames) {
+                        if (!refillStreamChunk(*v)) {
                             v->playing = false;
                             break;
                         }
                     }
-                    filled += static_cast<uint32_t>(got);
-                }
-                for (uint32_t i = 0; i < filled * 2u; ++i) {
-                    out[i] += tmp[i] * gain;
+                    if (!v->playing) break;
+                    const size_t idx0 = static_cast<size_t>(v->streamPos);
+                    const size_t idx1 = std::min(idx0 + 1u, v->streamFrames - 1u);
+                    const float frac = static_cast<float>(v->streamPos - static_cast<double>(idx0));
+                    const float l0 = v->streamStereo[idx0 * 2 + 0];
+                    const float r0 = v->streamStereo[idx0 * 2 + 1];
+                    const float l1 = v->streamStereo[idx1 * 2 + 0];
+                    const float r1 = v->streamStereo[idx1 * 2 + 1];
+                    out[i * 2 + 0] += (l0 + (l1 - l0) * frac) * gainL;
+                    out[i * 2 + 1] += (r0 + (r1 - r0) * frac) * gainR;
+                    v->streamPos += step;
                 }
             }
         }
@@ -270,11 +336,17 @@ void bassSetPaused(bool paused) {
 uint32_t bassDecodedSamples() { return bass().statSamples.load(std::memory_order_relaxed); }
 uint32_t bassDecodedStreams() { return bass().statStreams.load(std::memory_order_relaxed); }
 
+void bassMixTestFrames(float* outStereo, uint32_t frameCount) {
+    if (!outStereo || frameCount == 0) return;
+    bass().mixFrames(outStereo, frameCount);
+}
+
 }  // namespace tw2
 
 extern "C" {
 
-// BOOL BASS_Init(int device, DWORD freq, DWORD flags, HWND win, const GUID* clsid)
+// BASS 2.1 signature (verified at 0x458ea3):
+// BOOL BASS_Init(int device, DWORD freq, DWORD flags, HWND win)  -> 4 stdcall args!
 void imp_BASS_BASS_Init(CpuContext* ctx) {
     uint32_t freq = w32_arg(ctx, 1);
     BassEngine& eng = bass();
@@ -293,18 +365,30 @@ void imp_BASS_BASS_Init(CpuContext* ctx) {
         ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
         cfg.playback.format = ma_format_f32;
         cfg.playback.channels = 2;
-        cfg.sampleRate = rate;
+        cfg.sampleRate = 0;  // Use Android native hardware rate (typically 48000 Hz)
         cfg.dataCallback = maDataCallback;
-        if (ma_device_init(nullptr, &cfg, &eng.device) == MA_SUCCESS) {
-            if (ma_device_start(&eng.device) == MA_SUCCESS) {
+        ma_result r = ma_device_init(nullptr, &cfg, &eng.device);
+        if (r == MA_SUCCESS) {
+            if (eng.device.sampleRate >= 8000u && eng.device.sampleRate <= 192000u) {
+                std::lock_guard<std::mutex> lk(eng.mu);
+                eng.outRate = eng.device.sampleRate;
+            }
+            ma_result rs = ma_device_start(&eng.device);
+            if (rs == MA_SUCCESS) {
                 eng.deviceStarted = true;
+                BASS_LOGI("Audio started: backend=%s rate=%u Hz",
+                          ma_get_backend_name(eng.device.pContext->backend),
+                          eng.device.sampleRate);
             } else {
+                BASS_LOGE("ma_device_start failed: %d", static_cast<int>(rs));
                 ma_device_uninit(&eng.device);
             }
+        } else {
+            BASS_LOGE("ma_device_init failed: %d", static_cast<int>(r));
         }
     }
 #endif
-    w32_ret(ctx, 5, 1u);
+    w32_ret(ctx, 4, 1u);
 }
 
 void imp_BASS_BASS_Free(CpuContext* ctx) {
@@ -385,6 +469,14 @@ void imp_BASS_BASS_SampleLoad(CpuContext* ctx) {
 void imp_BASS_BASS_SampleGetChannel(CpuContext* ctx) {
     uint32_t hSample = w32_arg(ctx, 0);
     std::lock_guard<std::mutex> lk(bass().mu);
+    // Prune completed one-shot SFX voices so the map never grows unboundedly.
+    for (auto it = bass().voices.begin(); it != bass().voices.end(); ) {
+        if (it->second && !it->second->isStream && !it->second->playing && it->second->samplePos > 0.0) {
+            it = bass().voices.erase(it);
+        } else {
+            ++it;
+        }
+    }
     auto it = bass().samples.find(hSample);
     if (it == bass().samples.end()) {
         w32_ret(ctx, 2, 0u);
@@ -477,8 +569,13 @@ void imp_BASS_BASS_ChannelPlay(CpuContext* ctx) {
     if (it == bass().voices.end()) { w32_ret(ctx, 2, 0u); return; }
     auto& v = it->second;
     if (restart) {
-        if (v->isStream && v->vorbis) stb_vorbis_seek_start(v->vorbis);
-        else v->samplePos = 0.0;
+        if (v->isStream && v->vorbis) {
+            stb_vorbis_seek_start(v->vorbis);
+            v->streamFrames = 0;
+            v->streamPos = 0.0;
+        } else {
+            v->samplePos = 0.0;
+        }
     }
     v->playing = true;
     w32_ret(ctx, 2, 1u);
@@ -506,10 +603,16 @@ void imp_BASS_BASS_ChannelIsActive(CpuContext* ctx) {
 void imp_BASS_BASS_ChannelSetAttributes(CpuContext* ctx) {
     uint32_t h = w32_arg(ctx, 0);
     int32_t vol = static_cast<int32_t>(w32_arg(ctx, 2));
+    int32_t pan = static_cast<int32_t>(w32_arg(ctx, 3));
     std::lock_guard<std::mutex> lk(bass().mu);
     auto it = bass().voices.find(h);
-    if (it != bass().voices.end() && vol >= 0) {
-        it->second->volume = std::max(0.0f, std::min(1.0f, static_cast<float>(vol) / 100.0f));
+    if (it != bass().voices.end()) {
+        if (vol >= 0) {
+            it->second->volume = std::max(0.0f, std::min(1.0f, static_cast<float>(vol) / 100.0f));
+        }
+        if (pan >= -100 && pan <= 100) {
+            it->second->pan = static_cast<float>(pan) / 100.0f;
+        }
     }
     w32_ret(ctx, 4, 1u);
 }
