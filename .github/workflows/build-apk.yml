@@ -96,13 +96,29 @@ jobs:
       - name: Build debug APK
         run: gradle assembleDebug --no-daemon --stacktrace $TW2_DATA_ARG $TW2_GEN_ARG
 
-      - name: Upload debug APK
+      - name: Publish debug APK to rolling latest-debug release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk work/tradewinds2-arm64-debug.apk
+          ls -lh work/tradewinds2-arm64-debug.apk
+          if gh release view latest-debug >/dev/null 2>&1; then
+            gh release upload latest-debug work/tradewinds2-arm64-debug.apk --clobber
+          else
+            gh release create latest-debug work/tradewinds2-arm64-debug.apk \
+              --prerelease \
+              --title "Latest Debug APK (ARM64)" \
+              --notes "Latest standalone Tradewinds 2 ARM64 debug APK built by GitHub Actions."
+          fi
+
+      - name: Upload debug APK artifact (best-effort)
         uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: tw2-debug-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 7
 
       - name: Build signed release APK
         if: startsWith(github.ref, 'refs/tags/v')
