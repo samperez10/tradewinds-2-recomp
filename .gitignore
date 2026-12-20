@@ -1,0 +1,11 @@
+.gradle/
+build/
+local.properties
+*.iml
+.idea/
+.cxx/
+release.jks
+*.keystore
+# game data must never be committed
+*.data
+tw2/
